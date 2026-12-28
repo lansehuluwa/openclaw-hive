@@ -1540,9 +1540,10 @@ async def create_instance_impl(req: InstanceCreate, created_by: str,
         base.run_config.obs.skill_download_path = _strip_skill(req.skill_dir)
     if req.default_skills:
         base.run_config.obs.default_skills = [s.strip() for s in req.default_skills.split(",") if s.strip()]
-    # 默认技能目录由平台从 platform/.env 注入实例 config.yaml，hive 只读配置，
-    # 不再自己解析 .env；留空则 default skills 直接走 skill_download_path。
-    base.run_config.obs.default_skills_path = (settings.DEFAULT_SKILLS_OBS_PATH or "").strip()
+    # 默认技能目录：env 有值则写入实例 config.yaml；为空保留 config.yaml 原值。
+    _default_skill_src = (settings.DEFAULT_SKILLS_OBS_PATH or "").strip()
+    if _default_skill_src:
+        base.run_config.obs.default_skill_download_path = _default_skill_src
     if req.agent_dir:
         base.run_config.obs.agents_download_path = _strip_obs(req.agent_dir)
     if req.user_config_dir:
