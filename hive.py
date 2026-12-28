@@ -3071,7 +3071,13 @@ def main() -> None:
     config_obj = load_yaml_config(args.config)
     run_cfg = config_obj.run_config
     sandbox_keys = list(config_obj.sandbox.keys())
-    sandbox_type = sandbox_keys[0] if sandbox_keys else "x86_cpu"
+    # 平台沙箱配置叠加后可能同时保留模板的 x86_cpu 和本次选的 windows；
+    # 必须以 sandbox_active_key 为准，不能取第一个键。
+    active_key = str(config_obj.get("sandbox_active_key") or "").strip()
+    sandbox_type = (
+        active_key if active_key in config_obj.sandbox
+        else (sandbox_keys[0] if sandbox_keys else "x86_cpu")
+    )
     sandbox_home = run_cfg.sandbox.get("home") or _sandbox_home(sandbox_type)
     harness_type = set_agent_framework(run_cfg.harness_type, sandbox_type, sandbox_home)
     print(f"  Framework: {harness_type}")

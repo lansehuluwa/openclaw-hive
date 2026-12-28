@@ -1160,9 +1160,14 @@ class PrestartGate:
             self.add("R07.2", "skip", "未启用流水线")
             return
         task_section = (self.instance_config.get("run_config") or {}).get("task") or {}
-        # 与 hive.py main() 取沙箱类型的方式一致：sandbox 段的第一个键。
-        sandbox_keys = list((self.instance_config.get("sandbox") or {}).keys())
-        active_key = sandbox_keys[0] if sandbox_keys else "x86_cpu"
+        # 与 hive.py main() 一致：优先 sandbox_active_key，缺失才取第一个键。
+        sandbox_section = self.instance_config.get("sandbox") or {}
+        sandbox_keys = list(sandbox_section.keys())
+        configured_key = str(self.instance_config.get("sandbox_active_key") or "").strip()
+        active_key = (
+            configured_key if configured_key in sandbox_section
+            else (sandbox_keys[0] if sandbox_keys else "x86_cpu")
+        )
         try:
             hive_pipeline = _load_hive_pipeline_module()
             steps = hive_pipeline.parse_pipeline(
