@@ -50,7 +50,7 @@
         <el-tabs v-model="activeTab" style="margin-top:8px">
           <el-tab-pane label="Harness 配置" name="harness">
             <el-form-item label="模型 Base URL">
-              <el-input v-model="form.model_base_url" :placeholder="['opencode','pi','codex','grok','taichu'].includes(form.harness_type) ? '例如：http://192.168.30.95:8084（自动补 /v1）' : '例如：http://192.168.30.95:8084'" />
+              <el-input v-model="form.model_base_url" :placeholder="['opencode','pi','codex','grok','taichu','codebuddy'].includes(form.harness_type) ? '例如：http://192.168.30.95:8084（自动补 /v1）' : '例如：http://192.168.30.95:8084'" />
             </el-form-item>
             <el-form-item label="Invite Code">
               <el-input v-model="form.invite_code" placeholder="pangu" />
@@ -188,6 +188,7 @@ async function generateApiKey() {
     if (baseUrl) params.base_url = baseUrl
     const res = await api.post('/generate-api-key', null, { params })
     agents.value[keyTargetAgentIdx].api_key = res.api_key
+    agents.value[keyTargetAgentIdx].api_key_name = res.key_name || keyForm.value.name
     ElMessage.success(`API Key 已生成: ${res.api_key.slice(0, 4)}****${res.api_key.slice(-4)}`)
     keyDialogVisible.value = false
   } catch {
@@ -207,13 +208,13 @@ const defaultForm = () => ({
   code_repo_id: null,
 })
 const form = ref(defaultForm())
-const agents = ref([{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api: '', invite_code: '' }])
+const agents = ref([{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api_key_name: '', api: '', invite_code: '' }])
 function harnessColor(type) { return harnessStore.color(type) }
 function harnessTagStyle(type) { return harnessStore.tagStyle(type) }
 function harnessLabel(type) { return harnessStore.label(type) }
 
 function addAgent() {
-  agents.value.push({ name: '', model: '', provider: '', base_url: '', api_key: '', api: '', invite_code: '' })
+  agents.value.push({ name: '', model: '', provider: '', base_url: '', api_key: '', api_key_name: '', api: '', invite_code: '' })
   activeAgentTab.value = String(agents.value.length - 1)
 }
 
@@ -246,7 +247,7 @@ function openCreateDialog() {
   isEditing.value = false
   editingId = null
   form.value = defaultForm()
-  agents.value = [{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api: '', invite_code: '' }]
+  agents.value = [{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api_key_name: '', api: '', invite_code: '' }]
   activeTab.value = 'harness'
   activeAgentTab.value = '0'
   dialogVisible.value = true
@@ -269,7 +270,7 @@ function openEditDialog(row) {
     const parsed = JSON.parse(row.agents_json || '[]')
     agents.value = parsed.length ? parsed : [{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api: '', invite_code: '' }]
   } catch {
-    agents.value = [{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api: '', invite_code: '' }]
+    agents.value = [{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api_key_name: '', api: '', invite_code: '' }]
   }
   activeTab.value = 'harness'
   activeAgentTab.value = '0'

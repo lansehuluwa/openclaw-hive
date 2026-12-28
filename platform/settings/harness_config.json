@@ -35,6 +35,14 @@
         "agent_config": "cc_settings.json",
         "ui_color": "#67c23a"
     },
+    "codebuddy": {
+        "id": "codebuddy",
+        "name": "CodeBuddy",
+        "hive_config": "config.yaml",
+        "user_config": "user_proxy_model.json",
+        "agent_config": "codebuddy_models.json",
+        "ui_color": "#16a085"
+    },
     "jiuwenswarm-dev": {
         "id": "jiuwenswarm-dev",
         "name": "JiuwenSwarm-dev",

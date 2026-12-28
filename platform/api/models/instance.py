@@ -8,6 +8,8 @@ class AgentConfig(BaseModel):
     provider: str = ""
     base_url: str = ""
     api_key: str = ""
+    # 自动申请 key 时上游实际落盘的名称（详情页创建参数展示用）
+    api_key_name: str = ""
     api: str = ""
     invite_code: str = ""
 
@@ -103,6 +105,8 @@ class InstanceCreate(BaseModel):
 
     # openclaw.json 可配置项
     model_api_key: str = ""
+    # 自动申请 key 时上游实际落盘的名称（详情页「创建参数 → 基本配置」展示）
+    model_api_key_name: str = ""
     model_base_url: str = ""
     model_id: str = ""
     model_api_type: str = ""          # anthropic-messages 或 openai-completions
@@ -297,6 +301,8 @@ class BulkKeyRequest(BaseModel):
 class BulkKeyItem(BaseModel):
     name: str
     api_key: str = ""
+    # 上游实际落盘的 key 名称（可能因长度限制与请求 name 不同）
+    key_name: str = ""
     error: str = ""
 
 

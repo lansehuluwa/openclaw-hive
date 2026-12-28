@@ -73,7 +73,7 @@ _FRAMEWORK_LAYOUTS: dict = {
         "workspace_base": "/home/ma-user/.claude/workspace",
         "skill_subdir": ".claude/skills",
     },
-    "workbuddy": {
+    "codebuddy": {
         "harness_dir":            "/home/ma-user/.codebuddy",
         "harness_local_config":   "uploads/codebuddy_models.json",
         "harness_sandbox_config": "/home/ma-user/.codebuddy/models.json",

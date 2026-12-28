@@ -1866,6 +1866,7 @@ const paramGroups = computed(() => {
         row('任务标识', cp.task_name),
         row('Harness 类型', harnessLabel(cp.harness_type), 'harness'),
         row('Invite Code', cp.invite_code),
+        row('密钥名称', cp.model_api_key_name),
         row('Harness 配置', harnessConfig),
       ],
     },

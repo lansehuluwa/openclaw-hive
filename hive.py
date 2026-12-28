@@ -311,6 +311,9 @@ class ObsBucketConfig:
     traj_save_bucket: str = "obs://rl-agentdata"
     traj_save_path: str = ""
     skill_download_path: str = "skills/260325/skill_localize/skills_library"
+    # 默认技能目录（桶内相对路径），由平台从 platform/.env 的
+    # DEFAULT_SKILLS_OBS_PATH 写入实例 config.yaml；hive 只读 config，不读 env。
+    default_skills_path: str = ""
     user_profile_download_path: str = ""
     user_config_download_path: str = ""
     agents_download_path: str = ""
@@ -1402,8 +1405,14 @@ class OpenClawDistillationTask:
     async def _download_s3_skills(self, data_config_file: str, sandbox_type: str) -> None:
         """Fetch task/default skills into the sandbox.
 
-        skill_download_path 以 "/" 开头或为 Windows 绝对路径 → 沙箱本地路径,
-        否则视为 OBS bucket 前缀。
+        default_skills 有两级来源：
+          1. run_config.obs.default_skills_path（由平台从 .env 的
+           DEFAULT_SKILLS_OBS_PATH 写入，桶内相对路径）优先；
+          2. 默认目录里没有该技能时，回退 config.yaml 的 skill_download_path。
+        task_skills 仍只从 config.yaml 的 skill_download_path 下载。
+
+        skill_download_path / default_skills_path 以 "/" 开头或为 Windows
+        绝对路径 → 沙箱本地路径，否则视为 OBS 地址/桶内前缀。
         """
         data_cfg = parse_data_config(data_config_file)
 
@@ -1412,7 +1421,8 @@ class OpenClawDistillationTask:
             project_dir = str(PureWindowsPath(self.config.sandbox_config.workspace, code_stem))
         else:
             project_dir = os.path.join(self.config.sandbox_config.workspace, code_stem)
-        skill_src = self.config.obs_config.skill_download_path
+        skill_src = (self.config.obs_config.skill_download_path or "").rstrip("/")
+        default_skills_src = (self.config.obs_config.default_skills_path or "").rstrip("/")
         skill_dir = (data_cfg.input_dir or {}).get("skill_dir", "skills")
         if not isinstance(skill_dir, str):
             skill_dir = "skills"
@@ -1430,27 +1440,44 @@ class OpenClawDistillationTask:
             self.logger.warning("No skills found, skipping download")
             return
 
-        # skill_src 以 "/" 开头 → 沙箱本地路径, 逐个 cp; 否则 → OBS 前缀, 逐个 obsutil
-        if not skill_src:
-            self.logger.warning("skill_download_path is empty, skipping skill download")
+        if not skill_src and not default_skills_src:
+            self.logger.warning(
+                "skill_download_path 与 default_skills_path 均为空，跳过技能下载"
+            )
             return
-        is_local = skill_src.startswith("/") or (
-            sandbox_type == "windows" and PureWindowsPath(skill_src).is_absolute()
-        )
+        if task_skills and not skill_src:
+            self.logger.warning(
+                "skill_download_path 为空，跳过 task skills（default skills 仍按默认目录处理）"
+            )
+            task_skills = []
 
-        async def download_skill(skill_path: str, target_path: str) -> None:
-            if is_local:
+        def _is_local_source(source: str) -> bool:
+            return source.startswith("/") or (
+                sandbox_type == "windows" and PureWindowsPath(source).is_absolute()
+            )
+
+        async def download_skill(
+            skill_path: str,
+            target_path: str,
+            source: str,
+            *,
+            attempts: int = 4,
+        ) -> None:
+            src = (source or "").rstrip("/")
+            if not src:
+                raise HiveError("S005", detail=f"empty skill source for {skill_path}")
+            if _is_local_source(src):
                 # 只 cp 需要的单个 skill。目标目录本身已是新沙箱, 且 openclaw-task
                 # 里一般没有 skills 目录, 不需要先删 —— 两个 workspace 并发复制同一个
                 # skill 时, 多余的 rm -rf 会让另一条链撞上 "Directory not empty" 而失败。
                 if sandbox_type == "windows":
-                    src = str(PureWindowsPath(skill_src, skill_path))
-                    inner = ps_copy_skill_command(src, target_path)
+                    src_path = str(PureWindowsPath(src, skill_path))
+                    inner = ps_copy_skill_command(src_path, target_path)
                 else:
-                    src = os.path.join(skill_src.rstrip("/"), skill_path)
-                    inner = (f"mkdir -p {target_path} && cp -r {src} {target_path}/")
+                    src_path = os.path.join(src, skill_path)
+                    inner = (f"mkdir -p {target_path} && cp -r {src_path} {target_path}/")
             else:
-                bucket_path = os.path.join(skill_src, skill_path) + "/"
+                bucket_path = f"{src}/{skill_path}/"
                 obs_cmd = get_obsutil_downloader_command(
                     self.client_config.s3,
                     objects_storage_path=target_path,
@@ -1462,7 +1489,7 @@ class OpenClawDistillationTask:
                     inner = ["cmd.exe", "/c", f'mkdir "{target_path}" & {obs_cmd}']
                 else:
                     inner = f"mkdir -p {target_path} && {obs_cmd}"
-            await self._run_skill_cmd(inner, detail=skill_path)
+            await self._run_skill_cmd(inner, detail=skill_path, attempts=attempts)
 
         start_time = time.time()
         unique_task_skills = list(dict.fromkeys(task_skills))
@@ -1472,22 +1499,51 @@ class OpenClawDistillationTask:
         ] + [
             ("default", skill, default_target_path) for skill in unique_default_skills
         ]
+        default_from_primary = 0
+        default_fallback = 0
         for index, (kind, skill, target_path) in enumerate(downloads, 1):
             self.logger.info(
                 f"Downloading skill sequentially ({index}/{len(downloads)}): "
                 f"kind={kind} skill={skill}"
             )
-            await download_skill(skill, target_path)
-        mode = "local-cp" if is_local else "obsutil"
+            if kind == "task":
+                await download_skill(skill, target_path, skill_src)
+                continue
+
+            # default：默认技能目录优先；那里没有（cp/obsutil 失败）才回退 config。
+            if default_skills_src and default_skills_src != skill_src:
+                try:
+                    await download_skill(
+                        skill, target_path, default_skills_src, attempts=1
+                    )
+                    default_from_primary += 1
+                    continue
+                except HiveError as exc:
+                    self.logger.warning(
+                        "default skill %s 不在默认技能目录，回退 config skill_download_path: %s",
+                        skill, exc,
+                    )
+                    if not skill_src:
+                        raise
+            await download_skill(skill, target_path, skill_src)
+            default_fallback += 1
+
+        modes = sorted({
+            "local-cp" if _is_local_source(src) else "obsutil"
+            for src in (skill_src, default_skills_src) if src
+        }) or ["none"]
         self.logger.info(
-            f"Downloaded skills ({mode}: task={len(unique_task_skills)}, "
-            f"default={len(unique_default_skills)}) in {time.time() - start_time:.1f}s"
+            f"Downloaded skills ({'+'.join(modes)}: task={len(unique_task_skills)}, "
+            f"default={len(unique_default_skills)} "
+            f"[default_dir={default_from_primary}, fallback={default_fallback}]) "
+            f"in {time.time() - start_time:.1f}s"
         )
 
-    async def _run_skill_cmd(self, command: str | list[str], *, detail: str) -> None:
+    async def _run_skill_cmd(
+        self, command: str | list[str], *, detail: str, attempts: int = 4
+    ) -> None:
         """在沙箱里执行 skill 命令；瞬时失败重试，耗尽后抛出 S005。"""
-        skill_download_retries = 3
-        attempts = skill_download_retries + 1
+        attempts = max(1, int(attempts))
 
         for attempt in range(1, attempts + 1):
             exec_request = ExtendExecCommand(
