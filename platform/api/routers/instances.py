@@ -327,7 +327,12 @@ def _truncate_key_name(name: str) -> str:
     return "".join(out)
 
 
-async def _request_api_key(base_url: str, invite_code: str, name: str) -> str:
+async def _request_api_key(base_url: str, invite_code: str, name: str) -> tuple[str, str]:
+    """向上游申请一把 key，返回 ``(api_key, 实际落盘的 key 名称)``。
+
+    名称会先经过 ``_truncate_key_name``；上游返回体若带 ``name`` 字段，以它为实际
+    名称（部分服务会截断/加后缀），否则用请求里发给上游的截断后名称。
+    """
     cfg = _load_key_gen_config()
     rule = _resolve_key_gen_rule(base_url, cfg)
 
@@ -374,7 +379,14 @@ async def _request_api_key(base_url: str, invite_code: str, name: str) -> str:
             # raise_for_status 拦不住，必须在这里把 message 透出来。否则用户只看到
             # 一句笼统的「未返回 api_key」，不知道是名字太长还是邀请码不对。
             raise UpstreamKeyError(_upstream_message(data) or "上游服务未返回 api_key")
-        return api_key
+        # 上游可能回显实际 key 名称；没有就用请求时截断后的名字。
+        response_name = data.get("name") or data.get("key_name")
+        effective_name = (
+            str(response_name).strip()
+            if response_name is not None and str(response_name).strip()
+            else name
+        )
+        return api_key, effective_name
 
 
 @key_router.post("/generate-api-key")
@@ -392,7 +404,7 @@ async def generate_api_key(
     if not invite_code:
         raise HTTPException(status_code=400, detail="invite_code 不能为空")
     try:
-        api_key = await _request_api_key(base_url or "", invite_code, name)
+        api_key, key_name = await _request_api_key(base_url or "", invite_code, name)
     except UpstreamKeyError as e:
         # 上游明确拒绝：原样透出它给的原因（如 "Token name is too long"），
         # 用户照提示自己改（把 key 名字改短）即可，不必来问。
@@ -416,7 +428,7 @@ async def generate_api_key(
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"申请 key 失败：{e}")
 
-    return {"api_key": api_key}
+    return {"api_key": api_key, "key_name": key_name}
 
 
 @key_router.post("/generate-api-keys")
@@ -450,8 +462,8 @@ async def generate_api_keys(
         if i > 0 and interval:
             await asyncio.sleep(interval)
         try:
-            api_key = await _request_api_key(req.base_url or "", req.invite_code, name)
-            items.append(BulkKeyItem(name=name, api_key=api_key))
+            api_key, key_name = await _request_api_key(req.base_url or "", req.invite_code, name)
+            items.append(BulkKeyItem(name=name, api_key=api_key, key_name=key_name))
         except UpstreamKeyError as e:
             items.append(BulkKeyItem(name=name, error=_truncate_upstream(str(e))))
         except httpx.HTTPStatusError as e:
@@ -1528,6 +1540,10 @@ async def create_instance_impl(req: InstanceCreate, created_by: str,
         base.run_config.obs.skill_download_path = _strip_skill(req.skill_dir)
     if req.default_skills:
         base.run_config.obs.default_skills = [s.strip() for s in req.default_skills.split(",") if s.strip()]
+    # 默认技能目录：env 有值则写入实例 config.yaml；为空保留 config.yaml 原值。
+    _default_skill_src = (settings.DEFAULT_SKILLS_OBS_PATH or "").strip()
+    if _default_skill_src:
+        base.run_config.obs.default_skill_download_path = _default_skill_src
     if req.agent_dir:
         base.run_config.obs.agents_download_path = _strip_obs(req.agent_dir)
     if req.user_config_dir:
@@ -1573,6 +1589,7 @@ async def create_instance_impl(req: InstanceCreate, created_by: str,
     # 不要硬编码成 jw_config.yaml —— 旧标识 jiuwenswarm 的 agent_config 恰好就是它, 兼容。
     jw_config_path = os.path.join(instance_dir, _agent_cfg)
     openclaw_path = os.path.join(instance_dir, _agent_cfg)
+    codebuddy_path = os.path.join(instance_dir, _agent_cfg)
     base.run_config.sandbox.harness_local_config_file = os.path.join(instance_dir, _agent_cfg)
     base.run_config.sandbox.user_proxy_model_local_file = user_proxy_path
 
@@ -1701,6 +1718,78 @@ async def create_instance_impl(req: InstanceCreate, created_by: str,
 
         with open(cc_settings_path, "w", encoding="utf-8") as f:
             json.dump(cc_cfg, f, indent=2, ensure_ascii=False)
+    elif req.harness_type == "codebuddy":
+        # models.json 结构: {"models":[{id,name,url,apiKey,...}], "availableModels":[id]}
+        # CodeBuddy 自定义模型 url 必须是完整的 /v1/chat/completions。
+        codebuddy_template = os.path.join(harness_settings_dir, "codebuddy_models.json")
+        if not os.path.exists(codebuddy_template):
+            codebuddy_template = os.path.join(settings.SETTINGS_DIR, "codebuddy_models.json")
+        with open(codebuddy_template, "r", encoding="utf-8") as f:
+            codebuddy_cfg = json.load(f)
+
+        def _codebuddy_url(value: str) -> str:
+            url = (value or "").strip().rstrip("/")
+            if not url:
+                return ""
+            # 已是完整端点（OpenAI chat/completions、Anthropic messages 等）则原样保留
+            if url.endswith(("/chat/completions", "/messages", "/responses")):
+                return url
+            if not url.endswith("/v1"):
+                url += "/v1"
+            return url + "/chat/completions"
+
+        models = codebuddy_cfg.setdefault("models", [])
+        if not isinstance(models, list):
+            models = []
+            codebuddy_cfg["models"] = models
+        available = codebuddy_cfg.setdefault("availableModels", [])
+        if not isinstance(available, list):
+            available = []
+            codebuddy_cfg["availableModels"] = available
+
+        def _upsert_codebuddy_model(model_id: str, base_url: str, api_key: str) -> None:
+            if not model_id:
+                return
+            entry = next(
+                (m for m in models if isinstance(m, dict) and m.get("id") == model_id),
+                None,
+            )
+            if entry is None:
+                entry = {
+                    "id": model_id,
+                    "name": model_id,
+                    "vendor": "custom",
+                    "maxInputTokens": 200000,
+                    "maxOutputTokens": 8192,
+                    "temperature": 0.7,
+                    "supportsToolCall": True,
+                    "supportsImages": False,
+                }
+                models.append(entry)
+            entry["name"] = model_id
+            url = _codebuddy_url(base_url)
+            if url:
+                entry["url"] = url
+            if api_key:
+                entry["apiKey"] = api_key
+            if model_id not in available:
+                available.append(model_id)
+
+        _upsert_codebuddy_model(
+            req.model_id, req.model_base_url, req.model_api_key
+        )
+        # 非主 agent（evaluator 等）走同一 models.json；否则禁用内置模型后找不到条目。
+        for ag in (req.agents or []):
+            if ag.name == "user_simulator" or not ag.model:
+                continue
+            _upsert_codebuddy_model(
+                ag.model,
+                ag.base_url or req.model_base_url,
+                ag.api_key or req.model_api_key,
+            )
+
+        with open(codebuddy_path, "w", encoding="utf-8") as f:
+            json.dump(codebuddy_cfg, f, indent=2, ensure_ascii=False)
     elif req.harness_type == "openjiuwen":
         openjiuwen_template = os.path.join(harness_settings_dir, "openjiuwen.json")
         if not os.path.exists(openjiuwen_template):
@@ -2102,7 +2191,9 @@ async def create_instance_impl(req: InstanceCreate, created_by: str,
             # 中文实验名一个字 3 字节，很容易顶破上游的名字长度限制；
             # task_name 形如 batch-20261124-007-c1，短、唯一、还能直接对回子任务。
             key_name = f"{created_by}_{req.task_name}"
-            req.model_api_key = await _request_api_key(req.model_base_url or "", req.invite_code, key_name)
+            req.model_api_key, req.model_api_key_name = await _request_api_key(
+                req.model_base_url or "", req.invite_code, key_name
+            )
             if not req.model_api_key:
                 raise ValueError("申请接口未返回 api_key，请检查 key_gen.yaml 配置与响应字段")
             if req.harness_type == "hermes" and os.path.exists(hermes_config_path):
@@ -2126,6 +2217,28 @@ async def create_instance_impl(req: InstanceCreate, created_by: str,
                 cc_cfg["env"]["ANTHROPIC_AUTH_TOKEN"] = req.model_api_key
                 with open(cc_settings_path, "w", encoding="utf-8") as f:
                     json.dump(cc_cfg, f, indent=2, ensure_ascii=False)
+            elif req.harness_type == "codebuddy" and os.path.exists(codebuddy_path):
+                with open(codebuddy_path, "r", encoding="utf-8") as f:
+                    codebuddy_cfg = json.load(f)
+                target_model = ""
+                if os.path.exists(user_proxy_path):
+                    try:
+                        with open(user_proxy_path, "r", encoding="utf-8") as f:
+                            target_model = str(
+                                (json.load(f).get("main") or {}).get("model") or ""
+                            )
+                    except (OSError, json.JSONDecodeError):
+                        target_model = ""
+                for entry in codebuddy_cfg.get("models", []):
+                    if not isinstance(entry, dict):
+                        continue
+                    if target_model and entry.get("id") != target_model:
+                        continue
+                    entry["apiKey"] = req.model_api_key
+                    if not target_model:
+                        break
+                with open(codebuddy_path, "w", encoding="utf-8") as f:
+                    json.dump(codebuddy_cfg, f, indent=2, ensure_ascii=False)
             elif req.harness_type == "openjiuwen" and os.path.exists(openjiuwen_path):
                 with open(openjiuwen_path, "r", encoding="utf-8") as f:
                     openjiuwen_cfg = json.load(f)
@@ -2257,7 +2370,7 @@ async def create_instance_impl(req: InstanceCreate, created_by: str,
                     # 同主 Agent：用 task_name 保持名字短且可追溯。
                     # agent 名可能较长（user_simulator 就 14 字符），超长部分由
                     # _request_api_key 内的 _truncate_key_name 统一截断。
-                    agent_key = await _request_api_key(
+                    agent_key, agent_key_name = await _request_api_key(
                         ag.base_url or "",
                         ag.invite_code,
                         f"{req.task_name}_{ag.name}",
@@ -2266,6 +2379,7 @@ async def create_instance_impl(req: InstanceCreate, created_by: str,
                     # create_params 由 req.model_dump() 落库，只赋给局部变量会让
                     # 详情页「创建参数」里 agents[].api_key 显示为空（文件里却有真 key）。
                     ag.api_key = agent_key
+                    ag.api_key_name = agent_key_name
                 except Exception as e:
                     print(f"[api_key] agent {ag.name} 自动申请失败 (instance name={req.name}): {e}")
             if agent_key:
@@ -2282,6 +2396,17 @@ async def create_instance_impl(req: InstanceCreate, created_by: str,
         if req.user_proxy_base_url:
             sim["base_url"] = req.user_proxy_base_url
         user_proxy_cfg["user_simulator"] = sim
+
+    # CodeBuddy 的主模型由 client 的 per-agent override 注入；models.json 只负责
+    # 声明自定义模型目录，不能决定默认模型，所以这里补一条 main 路由。
+    if req.harness_type == "codebuddy":
+        main_model_id = req.model_id or next(
+            (ag.model for ag in (req.agents or [])
+             if ag.name == "main" and ag.model),
+            "",
+        )
+        if main_model_id:
+            user_proxy_cfg.setdefault("main", {})["model"] = main_model_id
 
     # 所有创建路径（agents 新格式、旧字段、模板默认值）都从这里统一收口。
     # user_simulator URL 固定规范为带 /v1。

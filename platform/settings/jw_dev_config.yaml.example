@@ -443,6 +443,9 @@ permissions:
   external_directory:
     '*': ask
 preferred_language: zh
+# 单轮 ReAct 最大思考轮数。服务端默认 100，无人值守长任务放大到 999999。
+react:
+  max_iterations: 999999
 sandbox:
   url: http://127.0.0.1:8321
   type: jiuwenbox

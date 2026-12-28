@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -73,7 +74,7 @@ _FRAMEWORK_LAYOUTS: dict = {
         "workspace_base": "/home/ma-user/.claude/workspace",
         "skill_subdir": ".claude/skills",
     },
-    "workbuddy": {
+    "codebuddy": {
         "harness_dir":            "/home/ma-user/.codebuddy",
         "harness_local_config":   "uploads/codebuddy_models.json",
         "harness_sandbox_config": "/home/ma-user/.codebuddy/models.json",
@@ -349,11 +350,20 @@ def _prepare_openjiuwen(ctx: "_PrepareContext") -> None:
 def _ensure_opencode_modalities(providers: dict) -> int:
     """给 provider.*.models.* 下的每个模型条目补上（或覆盖）modalities。
 
+    IMAGE_READING 决定主模型的输入模态：
+      - off（默认）：input=[image, text]，模型可直接读图（原生多模）；
+      - on：input=[text]，强制模型走 image-reading 工具读图。
+
     平台建实例时只按 model_id 合并 ``name``，hive 也只为缺失的模型补
     ``{"name": ...}``，因此模板/存量配置里的模型条目可能没有 modalities。
-    这里统一处理一遍：新模型、已存在模型、平台注入的 main 模型都覆盖成
-    ``input=[text,image], output=[text]``，返回处理条目数。
+    这里统一处理一遍：新模型、已存在模型、平台注入的 main 模型都按当前
+    IMAGE_READING 覆盖，返回处理条目数。
     """
+    image_reading = (
+        os.environ.get("IMAGE_READING", "off") or "off"
+    ).strip().lower() == "on"
+    input_modalities = ["text"] if image_reading else ["image", "text"]
+
     count = 0
     for provider in providers.values():
         if not isinstance(provider, dict):
@@ -365,7 +375,10 @@ def _ensure_opencode_modalities(providers: dict) -> int:
             if not isinstance(entry, dict):
                 entry = {"name": str(model_id)}
                 models[model_id] = entry
-            entry["modalities"] = {"input": ["text", "image"], "output": ["text"]}
+            entry["modalities"] = {
+                "input": list(input_modalities),
+                "output": ["text"],
+            }
             count += 1
     return count
 

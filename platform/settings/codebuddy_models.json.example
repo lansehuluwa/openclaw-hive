@@ -1,0 +1,19 @@
+{
+  "models": [
+    {
+      "id": "custom-model",
+      "name": "custom-model",
+      "vendor": "custom",
+      "apiKey": "sk-xxx",
+      "url": "http://your-gateway:8082/v1/chat/completions",
+      "maxInputTokens": 200000,
+      "maxOutputTokens": 8192,
+      "temperature": 0.7,
+      "supportsToolCall": true,
+      "supportsImages": false
+    }
+  ],
+  "availableModels": [
+    "custom-model"
+  ]
+}

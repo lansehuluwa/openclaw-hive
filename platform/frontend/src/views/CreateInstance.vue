@@ -169,7 +169,7 @@
                改成 select 后就复制不了地址了。 -->
           <el-form-item label="模型 Base URL">
             <el-autocomplete v-model="form.model_base_url" :fetch-suggestions="queryBaseUrls"
-              :placeholder="['opencode','pi','codex','grok','taichu'].includes(form.harness_type) ? '选择或输入，例如：http://192.168.30.95:8084（自动补 /v1）' : '选择或输入，例如：http://192.168.30.95:8084'"
+              :placeholder="['opencode','pi','codex','grok','taichu','codebuddy'].includes(form.harness_type) ? '选择或输入，例如：http://192.168.30.95:8084（自动补 /v1）' : '选择或输入，例如：http://192.168.30.95:8084'"
               style="width:100%" clearable :trigger-on-focus="true" fit-input-width>
               <template #default="{ item }">
                 <span>{{ item.value }}</span>
@@ -528,14 +528,24 @@ const keyDraft = ref({})
 function commitKeyDraft(slot) {
   const v = String(keyDraft.value[slot] || '').trim()
   if (!v) return
-  if (slot === '') form.value.model_api_key = v
-  else form.value.agents[slot].api_key = v
+  if (slot === '') {
+    form.value.model_api_key = v
+    form.value.model_api_key_name = ''
+  } else {
+    form.value.agents[slot].api_key = v
+    form.value.agents[slot].api_key_name = ''
+  }
   keyDraft.value[slot] = ''
 }
 
 function clearKey(slot) {
-  if (slot === '') form.value.model_api_key = ''
-  else form.value.agents[slot].api_key = ''
+  if (slot === '') {
+    form.value.model_api_key = ''
+    form.value.model_api_key_name = ''
+  } else {
+    form.value.agents[slot].api_key = ''
+    form.value.agents[slot].api_key_name = ''
+  }
   keyDraft.value[slot] = ''
 }
 
@@ -574,9 +584,11 @@ async function generateApiKey() {
       keyTarget.agentIdx?.done?.(res.api_key)
     } else if (keyTarget.type === 'agent' && keyTarget.agentIdx >= 0) {
       form.value.agents[keyTarget.agentIdx].api_key = res.api_key
+      form.value.agents[keyTarget.agentIdx].api_key_name = res.key_name || keyForm.value.name
       form.value.agents[keyTarget.agentIdx].invite_code = keyForm.value.invite_code
     } else {
       form.value.model_api_key = res.api_key
+      form.value.model_api_key_name = res.key_name || keyForm.value.name
       form.value.invite_code = keyForm.value.invite_code
     }
     localStorage.setItem('last_invite_code', keyForm.value.invite_code)
@@ -607,7 +619,7 @@ const form = ref({
   skill_dir: '', default_skills: '', agent_dir: '', user_config_dir: '', user_profile_dir: '',
   traj_save_path: '', source_traj_path: '', start_index: 0, total_num: 0, image_name: '',
   max_ttl_second: 36000,
-  model_api_key: '', model_base_url: '', model_api_type: '', model_id: '',
+  model_api_key: '', model_api_key_name: '', model_base_url: '', model_api_type: '', model_id: '',
   suffix_api_keys: true,
   // 本地网关默认开启：网关日志（logs_proxy）是「交付物 → 本地网关」与
   // 代理用量统计的唯一来源，默认关掉会让大多数实例没有这份数据。
@@ -628,13 +640,13 @@ const form = ref({
   copy_complete_from: null,
   queue_id: null,
   sandbox_config_id: 0,
-  agents: [{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api: '', invite_code: '' }],
+  agents: [{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api_key_name: '', api: '', invite_code: '' }],
 })
 
 const activeAgentTab = ref('0')
 
 function addAgent() {
-  form.value.agents.push({ name: '', model: '', provider: '', base_url: '', api_key: '', api: '', invite_code: '' })
+  form.value.agents.push({ name: '', model: '', provider: '', base_url: '', api_key: '', api_key_name: '', api: '', invite_code: '' })
   activeAgentTab.value = String(form.value.agents.length - 1)
 }
 
@@ -935,6 +947,7 @@ function applyTemplate(tpl) {
   form.value.image_name = tpl.image_name || defaultImageAddress.value || ''
   form.value.code_repo_id = tpl.code_repo_id || defaultRepoId.value || null
   form.value.model_api_key = ''
+  form.value.model_api_key_name = ''
   validateResults.value = {}
   try {
     const tplAgents = JSON.parse(tpl.agents_json || '[]')
@@ -945,6 +958,7 @@ function applyTemplate(tpl) {
         provider: a.provider || '',
         base_url: a.base_url || '',
         api_key: a.api_key || '',
+        api_key_name: a.api_key_name || '',
         api: a.api || '',
         invite_code: a.invite_code || '',
       }))

@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     ISSUE_DB_PATH: str = ""
     OBSUTIL_PATH: str = ""
     OBS_BUCKET: str = "obs://rl-agentdata"
+    # 默认技能目录（完整 obs:// 桶路径）：hive 优先从这里下载 default_skills。
+    DEFAULT_SKILLS_OBS_PATH: str = ""
+    # 默认技能名称，对应 config.yaml 的 run_config.obs.default_skills。
+    DEFAULT_SKILLS: str = ""
     CONFIG_TEMPLATE: str = ""
     SETTINGS_DIR: str = ""
     # Harness 配置目录的全局根。每个方案的相对路径存在 harness_configs.harness_dir，
