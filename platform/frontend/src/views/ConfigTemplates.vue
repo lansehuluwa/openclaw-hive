@@ -75,81 +75,6 @@
             <el-option v-for="t in operatorTypes" :key="t.type" :label="`${t.label}（${t.type}）`" :value="t.type" />
           </el-select>
         </el-form-item>
-
-        <el-tabs v-model="activeTab" style="margin-top:8px">
-          <el-tab-pane label="Harness 配置" name="harness">
-            <el-form-item label="模型 Base URL">
-              <el-input v-model="form.model_base_url" :placeholder="['opencode','pi','codex','grok','taichu','codebuddy'].includes(form.harness_type) ? '例如：http://192.168.30.95:8084（自动补 /v1）' : '例如：http://192.168.30.95:8084'" />
-            </el-form-item>
-            <el-form-item label="Invite Code">
-              <el-input v-model="form.invite_code" placeholder="pangu" />
-            </el-form-item>
-            <el-form-item v-if="['openclaw','opencode','pi','dsh','hermes','grok','jiuwenswarm-dev','jiuwenswarm-xiaoyi'].includes(form.harness_type)" label="API 类型">
-              <el-select v-model="form.model_api_type" clearable style="width:100%">
-                <el-option label="Anthropic Messages" value="anthropic-messages" />
-                <el-option label="OpenAI Completions" value="openai-completions" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="模型 ID">
-              <el-input v-model="form.model_id" placeholder="例如：claude-opus-4-7-thinking" />
-            </el-form-item>
-          </el-tab-pane>
-
-          <el-tab-pane label="用户模拟配置" name="agents">
-            <div class="agent-tabs-header">
-              <el-button size="small" text type="primary" @click="addAgent"><el-icon><Plus /></el-icon></el-button>
-            </div>
-            <el-tabs v-model="activeAgentTab" type="card" @tab-remove="removeAgentTab">
-              <el-tab-pane v-for="(ag, idx) in agents" :key="idx" :label="ag.name || '未命名'" :name="String(idx)" :closable="idx !== 0">
-                <el-form-item label="Agent 名称">
-                  <el-input v-model="ag.name" placeholder="例如：user_simulator" />
-                </el-form-item>
-                <el-form-item label="Base URL">
-                  <el-input v-model="ag.base_url" placeholder="例如：http://192.168.30.95:8084" />
-                </el-form-item>
-                <el-form-item label="API Key">
-                  <div style="display:flex;gap:8px;width:100%">
-                    <el-input v-model="ag.api_key" placeholder="留空则无" style="flex:1" show-password />
-                    <el-button type="primary" @click="openKeyDialog(idx)">新建KEY</el-button>
-                  </div>
-                  <div v-if="ag.api_key" style="font-size:12px;color:#999;margin-top:4px">
-                    {{ ag.api_key.length > 8 ? ag.api_key.slice(0, 4) + '****' + ag.api_key.slice(-4) : '' }}
-                  </div>
-                </el-form-item>
-                <el-form-item label="API 类型">
-                  <el-select v-model="ag.api" clearable style="width:100%">
-                    <el-option label="OpenAI Completions" value="openai-completions" />
-                    <el-option label="Anthropic Messages" value="anthropic-messages" />
-                  </el-select>
-                </el-form-item>
-                <el-form-item label="模型 ID">
-                  <el-input v-model="ag.model" placeholder="例如：gemini-3-flash-preview" />
-                </el-form-item>
-              </el-tab-pane>
-            </el-tabs>
-          </el-tab-pane>
-
-          <el-tab-pane label="高级配置" name="advanced">
-            <el-form-item label="镜像名称">
-              <el-select v-model="form.image_name" filterable allow-create default-first-option
-                placeholder="选择或输入镜像地址" style="width:100%" clearable>
-                <el-option v-for="img in imageList" :key="img.id" :label="img.name" :value="img.address"
-                  :style="img.remark ? 'height:auto;line-height:1.5;padding-top:6px;padding-bottom:6px' : ''">
-                  <div>
-                    <span>{{ img.name }}</span>
-                    <span style="float:right;color:#999;font-size:12px">{{ img.address.length > 40 ? '...' + img.address.slice(-40) : img.address }}</span>
-                  </div>
-                  <div v-if="img.remark" style="color:#999;font-size:12px;line-height:1.3;white-space:normal">{{ img.remark }}</div>
-                </el-option>
-              </el-select>
-            </el-form-item>
-            <el-form-item label="代码仓">
-              <el-select v-model="form.code_repo_id" placeholder="选择代码仓（可选）" style="width:100%" clearable>
-                <el-option v-for="repo in codeRepoList" :key="repo.id" :label="`${repo.name} / ${repo.version}`" :value="repo.id" />
-              </el-select>
-            </el-form-item>
-          </el-tab-pane>
-        </el-tabs>
       </el-form>
       <div v-if="readonly" class="tip">这是 {{ editingOwner }} 创建的模板，只能查看。可以点「复制为我的模板」后修改。</div>
       <ParamTabs :key="formKey" :params="params" :mode="kind" :step-type="params.step_type || 'reformat'" :readonly="readonly" />
@@ -193,66 +118,22 @@ const params = ref({})
 
 const dialogTitle = computed(() => (readonly.value ? '查看模板' : isEditing.value ? '编辑模板' : '新建模板'))
 
-const keyDialogVisible = ref(false)
-const keyGenerating = ref(false)
-const keyForm = ref({ invite_code: 'pangu', name: '' })
-let keyTargetAgentIdx = -1
-
-function openKeyDialog(agentIdx) {
-  keyTargetAgentIdx = agentIdx
-  const ag = agents.value[agentIdx]
-  keyForm.value.invite_code = form.value.invite_code || 'pangu'
-  keyForm.value.name = `${ag.name || 'agent'}-${form.value.name || 'template'}`
-  keyDialogVisible.value = true
-}
-
-async function generateApiKey() {
-  keyGenerating.value = true
-  try {
-    const baseUrl = agents.value[keyTargetAgentIdx]?.base_url || form.value.model_base_url
-    const params = {
-      invite_code: keyForm.value.invite_code,
-      name: keyForm.value.name,
-    }
-    if (baseUrl) params.base_url = baseUrl
-    const res = await api.post('/generate-api-key', null, { params })
-    agents.value[keyTargetAgentIdx].api_key = res.api_key
-    agents.value[keyTargetAgentIdx].api_key_name = res.key_name || keyForm.value.name
-    ElMessage.success(`API Key 已生成: ${res.api_key.slice(0, 4)}****${res.api_key.slice(-4)}`)
-    keyDialogVisible.value = false
-  } catch {
-  } finally {
-    keyGenerating.value = false
-  }
-}
-
-const defaultForm = () => ({
-  name: '默认配置',
-  harness_type: 'openclaw',
-  model_base_url: '',
-  invite_code: 'pangu',
-  model_api_type: '',
-  model_id: '',
-  image_name: '',
-  code_repo_id: null,
-})
-const form = ref(defaultForm())
-const agents = ref([{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api_key_name: '', api: '', invite_code: '' }])
-function harnessColor(type) { return harnessStore.color(type) }
-function harnessTagStyle(type) { return harnessStore.tagStyle(type) }
-function harnessLabel(type) { return harnessStore.label(type) }
-
-function addAgent() {
-  agents.value.push({ name: '', model: '', provider: '', base_url: '', api_key: '', api_key_name: '', api: '', invite_code: '' })
-  activeAgentTab.value = String(agents.value.length - 1)
-}
-
-function removeAgentTab(tabName) {
-  const idx = parseInt(tabName)
-  if (idx === 0) return
-  agents.value.splice(idx, 1)
-  if (parseInt(activeAgentTab.value) >= agents.value.length) {
-    activeAgentTab.value = String(agents.value.length - 1)
+function summary(row) {
+  const p = row.params || {}
+  const parts = []
+  if (row.kind === 'operator') {
+    const rules = Object.entries(p.rules || {}).map(([k, v]) => `${k}=${Array.isArray(v) ? v.join('+') : v}`)
+    if (rules.length) parts.push(`规则 ${rules.join(' ')}`)
+    if (p.code_repo_id) parts.push(`代码仓 #${p.code_repo_id}${p.input_version ? ' v' + p.input_version : ''}`)
+    if (p.main_python_file) parts.push(`入口 ${p.main_python_file}`)
+    if (p.timeout) parts.push(`超时 ${p.timeout}s`)
+    if (p.on_reject) parts.push(`reject→${p.on_reject}`)
+  } else {
+    if (p.model_id) parts.push(p.model_id)
+    if (p.model_base_url) parts.push(p.model_base_url)
+    if (p.image_name) parts.push(`镜像 ${p.image_name.split('/').pop()}`)
+    if (p.code_repo_id) parts.push(`代码仓 #${p.code_repo_id}${p.input_version ? ' v' + p.input_version : ''}`)
+    if ((p.agents || []).length) parts.push(`${p.agents.length} 个用户模拟`)
   }
   return parts.join(' · ') || '（全部用缺省值）'
 }
@@ -287,36 +168,16 @@ function onKindChange() {
 }
 
 function openCreateDialog() {
-  isEditing.value = false
-  editingId = null
-  form.value = defaultForm()
-  agents.value = [{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api_key_name: '', api: '', invite_code: '' }]
-  activeTab.value = 'harness'
-  activeAgentTab.value = '0'
-  dialogVisible.value = true
+  resetForm({ n: '', k: filterKind.value || 'agent' })
 }
 function openEditDialog(row) {
-  isEditing.value = true
-  editingId = row.id
-  form.value = {
-    name: row.name,
-    harness_type: row.harness_type,
-    model_base_url: row.model_base_url || '',
-    invite_code: row.invite_code || 'pangu',
-    model_api_type: row.model_api_type || '',
-    model_id: row.model_id || '',
-    image_name: row.image_name || '',
-    code_repo_id: row.code_repo_id || null,
-  }
-  try {
-    const parsed = JSON.parse(row.agents_json || '[]')
-    agents.value = parsed.length ? parsed : [{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api: '', invite_code: '' }]
-  } catch {
-    agents.value = [{ name: 'user_simulator', model: '', provider: '', base_url: '', api_key: '', api_key_name: '', api: '', invite_code: '' }]
-  }
-  activeTab.value = 'harness'
-  activeAgentTab.value = '0'
-  dialogVisible.value = true
+  resetForm({ id: row.id, n: row.name, k: row.kind, p: row.params, edit: true, ro: !row.can_edit, owner: row.owner })
+}
+function copyTemplate(row) {
+  resetForm({ n: `${row.name}-副本`, k: row.kind, p: row.params, from: row.id })
+}
+function copyFromDialog() {
+  resetForm({ n: `${name.value}-副本`, k: kind.value, p: params.value, from: editingId })
 }
 
 async function saveTemplate() {

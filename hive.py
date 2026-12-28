@@ -231,7 +231,15 @@ def set_agent_framework(name: str, sandbox_type: str = "x86_cpu", home: str = "/
 def get_obsutil_downloader_command(
     s3_config, objects_storage_path, bucket_path, *, incremental=False, jobs=None
 ):
-    command = f"{s3_config.s3_download_script} cp {s3_config.bucket_name}/{bucket_path} {objects_storage_path} -r -f"
+    # bucket_path 支持桶内相对路径和完整 obs:// 地址
+    # （DEFAULT_SKILLS_OBS_PATH 使用完整桶路径时直接透传）。
+    bucket_path = str(bucket_path)
+    source = (
+        bucket_path
+        if bucket_path.startswith("obs://")
+        else f"{s3_config.bucket_name.rstrip('/')}/{bucket_path.lstrip('/')}"
+    )
+    command = f"{s3_config.s3_download_script} cp {source} {objects_storage_path} -r -f"
     if incremental:
         command += " -u"
     if jobs is not None:
@@ -316,9 +324,9 @@ class ObsBucketConfig:
     traj_save_bucket: str = "obs://rl-agentdata"
     traj_save_path: str = ""
     skill_download_path: str = "skills/260325/skill_localize/skills_library"
-    # 默认技能目录（桶内相对路径），由平台从 platform/.env 的
-    # DEFAULT_SKILLS_OBS_PATH 写入实例 config.yaml；hive 只读 config，不读 env。
-    default_skills_path: str = ""
+    # 默认技能目录，由平台从 .env 的 DEFAULT_SKILLS_OBS_PATH 写入 config.yaml；
+    # 可为完整 obs:// 地址，hive 只读配置。
+    default_skill_download_path: str = ""
     user_profile_download_path: str = ""
     user_config_download_path: str = ""
     agents_download_path: str = ""
@@ -1419,12 +1427,12 @@ class OpenClawDistillationTask:
         """Fetch task/default skills into the sandbox.
 
         default_skills 有两级来源：
-          1. run_config.obs.default_skills_path（由平台从 .env 的
-           DEFAULT_SKILLS_OBS_PATH 写入，桶内相对路径）优先；
+          1. run_config.obs.default_skill_download_path（平台从 .env 的
+           DEFAULT_SKILLS_OBS_PATH 注入，支持完整 obs:// 路径）优先；
           2. 默认目录里没有该技能时，回退 config.yaml 的 skill_download_path。
         task_skills 仍只从 config.yaml 的 skill_download_path 下载。
 
-        skill_download_path / default_skills_path 以 "/" 开头或为 Windows
+        skill_download_path / default_skill_download_path 以 "/" 开头或为 Windows
         绝对路径 → 沙箱本地路径，否则视为 OBS 地址/桶内前缀。
         """
         data_cfg = parse_data_config(data_config_file)
@@ -1435,7 +1443,7 @@ class OpenClawDistillationTask:
         else:
             project_dir = os.path.join(self.config.sandbox_config.workspace, code_stem)
         skill_src = (self.config.obs_config.skill_download_path or "").rstrip("/")
-        default_skills_src = (self.config.obs_config.default_skills_path or "").rstrip("/")
+        default_skills_src = (self.config.obs_config.default_skill_download_path or "").rstrip("/")
         skill_dir = (data_cfg.input_dir or {}).get("skill_dir", "skills")
         if not isinstance(skill_dir, str):
             skill_dir = "skills"
@@ -1455,7 +1463,7 @@ class OpenClawDistillationTask:
 
         if not skill_src and not default_skills_src:
             self.logger.warning(
-                "skill_download_path 与 default_skills_path 均为空，跳过技能下载"
+                "skill_download_path 与 default_skill_download_path 均为空，跳过技能下载"
             )
             return
         if task_skills and not skill_src:
