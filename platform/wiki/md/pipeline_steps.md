@@ -52,6 +52,16 @@ updated_at: '2026-12-25T23:00:00'
   - 解析成 `input.json` 的 `step.params`（平台按步骤类型校验已知键，例如 reformat 的 `formats`）；
   - 原文写到 `_steps/{step_id}/attempt-001/extra_config.yaml`，文件路径放在环境变量 `HIVE_EXTRA_CONFIG` 里，脚本自行解析。
 
+### 规则：在算子模板里勾选
+
+步骤类型 `params_schema` 里的勾选类参数（枚举数组、开关）叫 **规则**，例如 reformat 的导出格式 `formats`。规则可以在三个地方设置，后面的覆盖前面的：
+
+1. 「配置模板」里的算子模板（类型选「算子模板」，在「规则」页签勾选）；
+2. 流水线编辑页 reformat 节点上的「规则」勾选；
+3. 启动流水线任务时点 reformat 节点，在弹窗里修改（只对本次任务生效）。
+
+设置了的规则覆盖 input.yaml 里的同名参数，脚本照常从 `input.json` 的 `step.params` 读取，不需要改动。都没设置时按 input.yaml，再没有就用脚本的缺省值。
+
 模板里有 reformat 时，平台自动给 rollout 加上 `step_env: {HIVE_SKIP_INLINE_EXPORT: "1"}`。代码仓的 `run_stats` 看到这个变量就跳过内嵌的 Roller / PanguML 导出，改由 reformat 步骤来做，避免重复导出。
 
 ## 二、步骤脚本的接口
@@ -74,6 +84,7 @@ hive 和步骤脚本之间只通过两个文件交接，都放在沙箱内：
 | `HIVE_STEP_INPUT` | input.json 的绝对路径 |
 | `HIVE_STEP_OUTPUT` | result.json 应写到的绝对路径 |
 | `HIVE_EXTRA_CONFIG` | 本步 input.yaml 版本写成的文件 `extra_config.yaml` 的路径；没选版本时不设置 |
+| `HIVE_UPSTREAM_DIR` | 多节点流水线任务里，非第一阶段的智能体节点导入的第一个上游结果目录（`_upstream/<节点ID>/`）；没有导入时不设置 |
 
 模板里配的 `step_env` 也以环境变量注入，只对这一步的脚本进程生效。
 
@@ -201,6 +212,21 @@ reformat 需要三个输入，在模板里缺省都连到 rollout：
 这一步不启动 harness，也不开本地网关，所以模型和 API key 都用不到。源轨迹保存路径不能和本实例的轨迹保存路径相同，否则建实例时报错。源目录下没有某个样本的 `logs/traj_stats_result.json` 时，这个样本记为 P002。
 
 注意：轨迹上传不清理目标目录。源样本如果在同一个轨迹保存路径下重跑过，OBS 上会留着旧的会话文件，restore 会一起下载回来，reformat 产出的 ACTF 会比原来多。
+
+### 多节点流水线任务：读取上游节点的结果
+
+在「新建任务 → 流水线任务」里启动的模板，每个智能体节点是一个阶段（一个实例），各有自己的 harness 和结果路径。下游节点只跑上游通过的样本；配置了「导入上游结果」时，执行前 hive 把上游节点该样本的结果目录（`{上游结果路径}/{config 名}/`）下载到沙箱的 `_upstream/<节点ID>/`：
+
+- input.json 的 `inputs.<节点ID>` 是 `kind: dir`，带 `local_path` 和 `obs_uri`；
+- 第一个导入的目录同时放在环境变量 `HIVE_UPSTREAM_DIR`。
+
+```python
+import json, os
+inp = json.load(open(os.environ["HIVE_STEP_INPUT"]))
+up = inp["inputs"].get("node1", {}).get("local_path") or os.environ.get("HIVE_UPSTREAM_DIR")
+```
+
+下载为空记 P002，下载命令失败记 P004。失败后在流水线任务详情页点「续跑」：已全部通过的阶段跳过；样本内已通过并已上传的步骤也跳过，hive 先把该样本自己的轨迹下载回沙箱，再从失败的那一步接着跑。
 
 ## 四、产物在哪
 

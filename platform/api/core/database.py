@@ -604,6 +604,33 @@ def self_heal_traj_level_nullable(conn):
     print("[db] task_traj_records.level 已放开 NOT NULL（重建表迁移完成）")
 
 
+def _migrate_config_templates(conn) -> None:
+    """配置模板改为共享 + params_json（见 services/config_template_params.py）。幂等。
+
+    第一次执行时先整表备份到 config_templates_bak_20261226（含旧模板里存的 agent key，
+    只在库里，接口不读），再用旧列生成 params_json 并清掉 agents_json 里的 key。
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(config_templates)").fetchall()}
+    if "params_json" in cols:
+        return
+    import json as _json
+    from ..services import config_template_params as ctp
+
+    conn.execute("CREATE TABLE IF NOT EXISTS config_templates_bak_20261226 AS SELECT * FROM config_templates")
+    conn.execute("ALTER TABLE config_templates ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent'")
+    conn.execute("ALTER TABLE config_templates ADD COLUMN params_json TEXT DEFAULT ''")
+    for row in conn.execute("SELECT * FROM config_templates").fetchall():
+        row = dict(row)
+        try:
+            params = ctp.from_legacy_row(row)
+        except Exception:
+            params = {}
+        conn.execute(
+            "UPDATE config_templates SET params_json = ?, agents_json = ? WHERE id = ?",
+            (_json.dumps(params, ensure_ascii=False),
+             _json.dumps(params.get("agents") or [], ensure_ascii=False), row["id"]))
+
+
 @contextmanager
 def init_db_lock(timeout: float = 120.0):
     """init_db 的跨进程互斥锁（带超时）。
@@ -1402,7 +1429,35 @@ def init_db_unlocked():
                 created_by TEXT DEFAULT '',
                 updated_at TIMESTAMP
             );
+
+            -- 流水线任务（多节点流水线）：按阶段串起多个普通实例，见 services/pipeline_runs.py。
+            -- params_json 含各阶段解析后的 InstanceCreate（带 key），读接口一律脱敏。
+            CREATE TABLE IF NOT EXISTS pipeline_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                template_id INTEGER,
+                template_name TEXT DEFAULT '',
+                params_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending',
+                current_stage INTEGER NOT NULL DEFAULT 0,
+                error TEXT DEFAULT '',
+                created_by TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_pipeline_runs_status ON pipeline_runs(status);
         """)
+
+        # migrate: 流水线任务的阶段实例
+        for col in ("pipeline_run_id INTEGER DEFAULT NULL", "pipeline_stage INTEGER DEFAULT NULL"):
+            try:
+                conn.execute(f"ALTER TABLE task_instances ADD COLUMN {col}")
+            except Exception:
+                pass
+        try:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ti_pipeline_run ON task_instances(pipeline_run_id)")
+        except Exception:
+            pass
 
         # 字典表初始只放 common 兜底，其余由运维在页面上按需创建
         try:
@@ -1574,6 +1629,8 @@ def init_db_unlocked():
                 UNIQUE(config_id, version)
             );
         """)
+
+        _migrate_config_templates(conn)
 
         for col in [
             "obs_harness_path TEXT DEFAULT ''",
