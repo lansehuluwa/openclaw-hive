@@ -307,6 +307,164 @@ async def artifact_pdf(
     return Response(content=body, media_type="application/pdf", headers=headers)
 
 
+# ============ 网关日志（llm_proxy_lite）============
+
+@router.get("/{instance_id}/gateway")
+async def get_gateway_logs(
+    instance_id: str,
+    task: str = Query(...),
+    text_limit: int = Query(default=store.GATEWAY_TEXT_LIMIT, ge=100, le=100000),
+    user: dict = Depends(get_current_user),
+):
+    """读本地网关日志（index + data/*.jsonl），后端解析并做字段级压缩后一次返回。
+
+    不走 /content 的字符分页：长会话单行可达 1MB+，固定 2M 字符上限会把某行切半，
+    导致后半全部退化「仅索引」。这里读全量、压缩图片与超长字符串；
+    超过 20MB 的单文件只读尾部并标 truncated_file；压缩后仍超响应体时用 next_row 续拉。
+    """
+    inst, obs_base, task_dir = await _resolve(instance_id, task)
+    if not os.path.isdir(task_dir):
+        raise HTTPException(status_code=404, detail="该 task 尚未下载到本地，请先点「下载此任务」")
+
+    rels = store.list_gateway_files(task_dir)
+    index_rows: list[dict] = []
+    files: list[dict] = []
+    truncated_files: list[str] = []
+    bad_lines = 0
+    stats = {"compacted_fields": 0, "removed_chars": 0, "images": 0}
+
+    for rel in rels:
+        path = _file_path(task_dir, rel)
+        is_index = rel == store.GATEWAY_INDEX_REL
+        out = await async_execute(store.read_gateway_file, path, rel, 0,
+                                  text_limit, store.GATEWAY_ROW_MAX_CHARS, not is_index)
+        if out["truncated_file"]:
+            truncated_files.append(rel)
+        bad_lines += out["bad_lines"]
+        for k in stats:
+            stats[k] += out["stats"][k]
+        if is_index:
+            index_rows = out["rows"]
+        else:
+            files.append({
+                "rel": rel, "size": out["size"], "total_lines": out["total_lines"],
+                "rows": out["rows"], "next_row": out["next_row"],
+                "bad_lines": out["bad_lines"], "truncated_file": out["truncated_file"],
+            })
+    return {
+        "index": index_rows,
+        "files": files,
+        "bad_lines": bad_lines,
+        "truncated_files": truncated_files,
+        "compacted_fields": stats["compacted_fields"],
+        "removed_chars": stats["removed_chars"],
+        "images": stats["images"],
+        "text_limit": text_limit,
+    }
+
+
+@router.get("/{instance_id}/gateway/more")
+async def get_gateway_rows(
+    instance_id: str,
+    task: str = Query(...),
+    file: str = Query(..., description="task 内相对路径，如 logs_proxy/traj/data/xxx.jsonl"),
+    row_offset: int = Query(default=0, ge=0),
+    text_limit: int = Query(default=store.GATEWAY_TEXT_LIMIT, ge=100, le=100000),
+    user: dict = Depends(get_current_user),
+):
+    """按行续拉一个网关 data 文件（压缩后仍超响应体时由前端调用）。"""
+    inst, obs_base, task_dir = await _resolve(instance_id, task)
+    if not store.GATEWAY_DATA_RE.match(store.clean_rel(file)):
+        raise HTTPException(status_code=400, detail="仅支持 logs_proxy/traj/data/*.jsonl")
+    path = _file_path(task_dir, file)
+    out = await async_execute(store.read_gateway_file, path, file, row_offset,
+                              text_limit, store.GATEWAY_ROW_MAX_CHARS, True)
+    return out
+
+
+@router.get("/{instance_id}/gateway/image")
+async def get_gateway_image(
+    instance_id: str,
+    task: str = Query(...),
+    file: str = Query(...),
+    row: int = Query(..., ge=0),
+    msg: int = Query(..., ge=0),
+    block: int = Query(..., ge=0),
+    user: dict = Depends(get_current_user),
+):
+    """取回网关日志里某条请求内联图片的原始字节（压缩时图片已替换成定位标记）。"""
+    inst, obs_base, task_dir = await _resolve(instance_id, task)
+    if not store.GATEWAY_DATA_RE.match(store.clean_rel(file)):
+        raise HTTPException(status_code=400, detail="仅支持 logs_proxy/traj/data/*.jsonl")
+    path = _file_path(task_dir, file)
+    try:
+        mime, body = await async_execute(store.gateway_image_bytes, path, row, msg, block)
+    except (KeyError, ValueError, IndexError) as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return Response(content=body, media_type=mime,
+                    headers={"X-Content-Type-Options": "nosniff",
+                             "Cache-Control": "private, max-age=3600"})
+
+
+# ============ PanguML 窗口文件 ============
+
+@router.get("/{instance_id}/pangu/file")
+async def get_pangu_file(
+    instance_id: str,
+    task: str = Query(...),
+    file: str = Query(..., description="task 内相对路径，如 logs/panguml/converted_fold.jsonl"),
+    row_offset: int = Query(default=0, ge=0),
+    text_limit: int = Query(default=store.PANGU_TEXT_LIMIT, ge=100, le=100000),
+    user: dict = Depends(get_current_user),
+):
+    """读 PanguML converted*.jsonl：后端逐行解析 + 字段级压缩，按行续拉。
+
+    与 /gateway 同一做法：不走 /content 的字符分页——完整窗口单行含内联图片时
+    可达数 MB，2M 字符上限会把行切半，前端 JSON.parse 失败报「第 1 行无法读取」。
+    """
+    inst, obs_base, task_dir = await _resolve(instance_id, task)
+    rel = store.clean_rel(file)
+    if not (store.is_pangu_jsonl(rel) or store.is_pangu_json(rel)):
+        raise HTTPException(status_code=400,
+                            detail="仅支持 logs/panguml/converted*.jsonl 或 sft_segments/<n>.json")
+    path = _file_path(task_dir, rel)
+    if store.is_pangu_json(rel):
+        try:
+            out = await async_execute(store.read_pangu_json, path, rel, text_limit)
+        except (ValueError, UnicodeDecodeError) as e:
+            raise HTTPException(status_code=400, detail=f"无法解析分段文件: {e}")
+        return out
+    out = await async_execute(store.read_pangu_file, path, rel, row_offset,
+                              text_limit, store.PANGU_ROW_MAX_CHARS, True)
+    return out
+
+
+@router.get("/{instance_id}/pangu/image")
+async def get_pangu_image(
+    instance_id: str,
+    task: str = Query(...),
+    file: str = Query(...),
+    row: int = Query(..., ge=0),
+    msg: int = Query(..., ge=0),
+    block: int = Query(..., ge=0),
+    user: dict = Depends(get_current_user),
+):
+    """取回 PanguML 窗口里内联图片的原始字节（压缩时已换成定位标记）。"""
+    inst, obs_base, task_dir = await _resolve(instance_id, task)
+    rel = store.clean_rel(file)
+    if not (store.is_pangu_jsonl(rel) or store.is_pangu_json(rel)):
+        raise HTTPException(status_code=400,
+                            detail="仅支持 logs/panguml/converted*.jsonl 或 sft_segments/<n>.json")
+    path = _file_path(task_dir, rel)
+    try:
+        mime, body = await async_execute(store.pangu_image_bytes, path, row, msg, block)
+    except (KeyError, ValueError, IndexError) as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return Response(content=body, media_type=mime,
+                    headers={"X-Content-Type-Options": "nosniff",
+                             "Cache-Control": "private, max-age=3600"})
+
+
 # ============ 按需下载 ============
 
 @router.post("/{instance_id}/request")

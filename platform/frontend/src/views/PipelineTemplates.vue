@@ -21,7 +21,7 @@
     </div>
 
     <div class="glass-card" style="padding:0;overflow:hidden">
-      <el-table :data="filtered" v-loading="loading" stripe border style="width:100%" @row-dblclick="open">
+      <el-table :data="pagedList" v-loading="loading" stripe border style="width:100%" @row-dblclick="open">
         <el-table-column prop="id" label="序号" width="80" align="center" />
         <el-table-column label="名称" min-width="180" show-overflow-tooltip>
           <template #default="{ row }">
@@ -62,6 +62,10 @@
         </el-table-column>
       </el-table>
     </div>
+    <div class="pager-row">
+      <el-pagination v-model:current-page="page" :page-size="pageSize" :total="filtered.length"
+        layout="total, prev, pager, next" background small />
+    </div>
     <div class="muted small" style="margin-top:10px">
       只有「已发布」的流水线会出现在新建任务页的下拉里；下线或删除不影响已经创建的实例（实例保存了展开后的快照）。
     </div>
@@ -69,7 +73,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Search } from '@element-plus/icons-vue'
@@ -82,6 +86,8 @@ const templates = ref([])
 const loading = ref(false)
 const keyword = ref('')
 const statusFilter = ref('')
+const page = ref(1)
+const pageSize = ref(20)
 
 const filtered = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
@@ -91,6 +97,15 @@ const filtered = computed(() => {
     if (!kw) return true
     return (t.name || '').toLowerCase().includes(kw) || (t.description || '').toLowerCase().includes(kw)
   })
+})
+
+const pagedList = computed(() =>
+  filtered.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
+
+watch([keyword, statusFilter], () => { page.value = 1 })
+watch(() => filtered.value.length, (n) => {
+  const maxPage = Math.max(1, Math.ceil(n / pageSize.value))
+  if (page.value > maxPage) page.value = maxPage
 })
 
 function open(row) {
@@ -125,6 +140,7 @@ onMounted(load)
 </script>
 
 <style scoped>
+.pager-row { display: flex; justify-content: flex-end; margin-top: 12px; }
 .header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
 .header-actions { display: flex; align-items: center; gap: 12px; }
 .filter-bar { display: flex; gap: 12px; margin-bottom: 16px; align-items: center; }

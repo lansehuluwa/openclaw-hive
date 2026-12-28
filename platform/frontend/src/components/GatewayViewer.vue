@@ -1,43 +1,14 @@
 <template>
   <div class="gw">
-    <!-- 顶部：整体用量 -->
-    <div class="gw-stats">
-      <div class="gw-stat">
-        <span class="gw-stat-label">请求</span>
-        <span class="gw-stat-value">{{ stats.total }}</span>
-        <span class="gw-stat-sub" :class="{ bad: stats.failed }">{{ stats.failed }} 失败</span>
-      </div>
-      <div class="gw-stat">
-        <span class="gw-stat-label">Input Tokens</span>
-        <span class="gw-stat-value">{{ fmtNum(stats.tokIn) }}</span>
-        <span class="gw-stat-sub">cached {{ fmtNum(stats.cached) }}</span>
-      </div>
-      <div class="gw-stat">
-        <span class="gw-stat-label">Output Tokens</span>
-        <span class="gw-stat-value">{{ fmtNum(stats.tokOut) }}</span>
-        <span class="gw-stat-sub">累计</span>
-      </div>
-      <div class="gw-stat">
-        <span class="gw-stat-label">Cache Hit</span>
-        <span class="gw-stat-value">{{ fmtPct(stats.cacheHit) }}</span>
-        <span class="gw-stat-sub">{{ stats.attempts }} 次上游尝试</span>
-      </div>
-      <div v-if="!stats.hasData" class="gw-stat is-warn">
-        <span class="gw-stat-label">正文数据</span>
-        <span class="gw-stat-value">仅索引</span>
-        <span class="gw-stat-sub">data/ 未随交付物上传</span>
-      </div>
-    </div>
-
-    <div v-if="truncated || stats.truncatedFiles" class="gw-warn">
-      网关日志内容被截断（文件过大或超过读取上限），仅解析已加载部分；完整内容请下载原始 JSONL。
-    </div>
-
+    <!-- 三栏：左请求列表 · 中详情 · 右概览（概览独立成栏，不再压住中间内容） -->
     <div class="gw-main">
       <!-- 左：请求列表 -->
-      <aside class="gw-list">
-        <div class="gw-list-head">请求列表 <span>{{ requests.length }}</span></div>
-        <div class="gw-list-body">
+      <aside class="gw-list" :class="{ collapsed: listCollapsed }">
+        <div class="gw-list-head" @click="listCollapsed = !listCollapsed">
+          <span class="gw-list-chev">{{ listCollapsed ? '▸' : '▾' }}</span>请求列表
+          <span>{{ requests.length }}</span>
+        </div>
+        <div v-show="!listCollapsed" class="gw-list-body">
           <div v-for="(r, i) in requests" :key="r.id || i" class="gw-item"
             :class="{ active: i === activeIdx }" @click="activeIdx = i">
             <div class="gw-item-top">
@@ -158,7 +129,19 @@
                         <MarkdownView v-if="b.isMarkdown" class="gmb-md" :content="b.text" />
                         <!-- image block -->
                         <div v-else-if="b.type === 'image_url' || b.type === 'image'" class="gmb-image-hint">
-                          [图片数据]
+                          <template v-if="b.image">
+                            <img v-if="imageUrls.get(b.key)" :src="imageUrls.get(b.key)"
+                              :alt="`图片 ${b.image.mime || ''} ${b.image.bytes || 0} 字节`"
+                              class="gmb-image">
+                            <div class="gmb-image-meta">
+                              {{ b.image.mime || 'image' }} · {{ fmtNum(b.image.bytes || b.image.chars || 0) }} 字节
+                              <span v-if="imageErrors.has(b.key)" class="gw-badge warn">
+                                加载失败{{ imageErrors.get(b.key) ? `：${imageErrors.get(b.key)}` : '' }}
+                              </span>
+                              <span v-else-if="!imageUrls.has(b.key)" class="gw-badge">加载中</span>
+                            </div>
+                          </template>
+                          <template v-else>[图片数据]</template>
                         </div>
                         <!-- tool_calls args / tool result 等 → <pre> -->
                         <pre v-else class="gw-pre gmb-pre">{{ b.text || '(空)' }}</pre>
@@ -303,15 +286,58 @@
 
         <div v-else class="gw-none gw-empty">没有可展示的网关请求</div>
       </section>
+      <!-- 右：整体概览 -->
+      <aside class="gw-side" :class="{ collapsed: sideCollapsed }">
+        <div class="gw-side-head" @click="sideCollapsed = !sideCollapsed">
+          <span class="gw-side-chev">{{ sideCollapsed ? '‹' : '›' }}</span>概览
+        </div>
+        <div v-show="!sideCollapsed" class="gw-side-body">
+      <div class="gw-stats">
+        <div class="gw-stat">
+          <span class="gw-stat-label">请求</span>
+          <span class="gw-stat-value">{{ stats.total }}</span>
+          <span class="gw-stat-sub" :class="{ bad: stats.failed }">{{ stats.failed }} 失败</span>
+        </div>
+        <div class="gw-stat">
+          <span class="gw-stat-label">Input Tokens</span>
+          <span class="gw-stat-value">{{ fmtNum(stats.tokIn) }}</span>
+          <span class="gw-stat-sub">cached {{ fmtNum(stats.cached) }}</span>
+        </div>
+        <div class="gw-stat">
+          <span class="gw-stat-label">Output Tokens</span>
+          <span class="gw-stat-value">{{ fmtNum(stats.tokOut) }}</span>
+          <span class="gw-stat-sub">累计</span>
+        </div>
+        <div class="gw-stat">
+          <span class="gw-stat-label">Cache Hit</span>
+          <span class="gw-stat-value">{{ fmtPct(stats.cacheHit) }}</span>
+          <span class="gw-stat-sub">{{ stats.attempts }} 次上游尝试</span>
+        </div>
+        <div v-if="!stats.hasData" class="gw-stat is-warn">
+          <span class="gw-stat-label">正文数据</span>
+          <span class="gw-stat-value">仅索引</span>
+          <span class="gw-stat-sub">data/ 未随交付物上传</span>
+        </div>
+      </div>
+
+      <div v-if="truncated || stats.truncatedFiles" class="gw-warn">
+        网关日志文件超过 20MB，仅解析已加载的尾部；完整内容请下载原始 JSONL。
+      </div>
+      <div v-else-if="compacted" class="gw-compact-note">
+        后端已压缩 {{ compacted }} 个超长字段（图片按需加载，过长文本保留头尾显示）。
+      </div>
+        </div>
+      </aside>
     </div>
   </div>
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { highlightJson } from '../utils/artifacts'
 import { copyText } from '../utils/clipboard'
+import api from '../api'
 import {
   buildGatewayModel, extractResponse, fmtGap, fmtGatewayTs,
   maskSecrets, normalizeMessages, maskSecret,
@@ -322,6 +348,9 @@ const props = defineProps({
   sources: { type: Array, default: () => [] },   // [{rel, text}]
   focusRel: { type: String, default: '' },       // 用户点开的那个网关文件
   truncated: { type: Boolean, default: false },
+  compacted: { type: Number, default: 0 },
+  instanceId: { type: String, default: '' },
+  task: { type: String, default: '' },
 })
 
 const TABS = [
@@ -339,12 +368,53 @@ const EVENTS_SHOWN = 100
 const tab = ref('overview')
 const activeIdx = ref(-1)
 const roleFilter = ref('all')
+const imageErrors = reactive(new Map())
+const imageUrls = reactive(new Map())   // block key → blob URL
+const listCollapsed = ref(false)
+const sideCollapsed = ref(false)
 const openBlocks = ref(new Set())
 const showMoreMsgs = ref(new Map())
 const openTools = ref(new Set())
 const openEvents = ref(new Set())
 
 const model = computed(() => buildGatewayModel(props.sources))
+
+// <img src> 不会走 axios 拦截器（不带 Authorization），直接把接口放进 src 必然 401。
+// 走 axios 取 blob（自动带 token、错误能拿到 detail），再换成本地 URL 渲染。
+const imageBlobUrls = []
+async function loadImage(b) {
+  if (!b?.image || imageUrls.has(b.key) || imageErrors.has(b.key)) return
+  const m = b.image
+  const params = {
+    task: props.task,
+    file: active.value?.data?.__rel || active.value?.file || '',
+    row: m.row ?? 0, msg: m.msg ?? 0, block: m.block ?? 0,
+  }
+  try {
+    const blob = await api.get(`/artifacts/${props.instanceId}/gateway/image`, {
+      params, responseType: 'blob', silent: true,
+    })
+    const url = URL.createObjectURL(blob)
+    imageBlobUrls.push(url)
+    imageUrls.set(b.key, url)
+  } catch (e) {
+    // blob 响应下 detail 是 Blob，读一次文本拿到真实原因
+    let msg = e?.message || '加载失败'
+    try {
+      const d = e?.response?.data
+      if (d instanceof Blob) msg = JSON.parse(await d.text())?.detail || msg
+    } catch { /* 忽略解析失败 */ }
+    imageErrors.set(b.key, msg)
+  }
+}
+
+// 只给「已展开可见」的图片块发请求：折叠状态下不预取
+function syncImages() {
+  if (tab.value !== 'messages') return
+  for (const b of flatBlocks.value) {
+    if (b.image && openBlocks.value.has(b.key)) loadImage(b)
+  }
+}
 const requests = computed(() => model.value.requests)
 const stats = computed(() => model.value.stats)
 
@@ -409,6 +479,7 @@ const flatBlocks = computed(() => {
         role: m.role === 'tool' ? 'toolResult' : m.role,
         type: b.type || 'text',
         text: b.text || '',
+        image: b.image || null,
         toolName: '',
         toolCallId: m.toolCallId || '',
         resolvedToolName: m.toolCallId ? (tcMap.get(m.toolCallId) || '') : '',
@@ -471,6 +542,7 @@ function toggleBlock(key) {
   const s = new Set(openBlocks.value)
   s.has(key) ? s.delete(key) : s.add(key)
   openBlocks.value = s
+  if (s.has(key)) nextTick(syncImages)
 }
 
 function toggleAllBlocks() {
@@ -610,7 +682,17 @@ function resetExpanded() {
 
 // 切换请求时保留当前 tab：排查 401 时通常要连着看几条的「错误」页，
 // 每次点回概览反而碍事。只重置消息展开状态与角色筛选。
-watch(active, () => { roleFilter.value = 'all'; resetExpanded() })
+watch(active, () => {
+  roleFilter.value = 'all'
+  resetExpanded()
+  nextTick(syncImages)
+  // 换请求后图片坐标整体变化，旧 blob 全部失效
+  for (const u of imageBlobUrls.splice(0)) URL.revokeObjectURL(u)
+  imageUrls.clear()
+  imageErrors.clear()
+})
+watch(tab, () => { nextTick(syncImages) })
+onBeforeUnmount(() => { for (const u of imageBlobUrls) URL.revokeObjectURL(u) })
 
 function roleLabel(role) {
   const map = { system: 'SYSTEM', user: 'USER', assistant: 'ASSISTANT',
@@ -690,20 +772,36 @@ async function copyRaw() {
 
 <style scoped>
 .gw { display: flex; flex-direction: column; height: 100%; min-height: 0; font-size: 12px; color: #28303d; }
-.gw-stats { display: flex; gap: 10px; padding: 10px 12px; border-bottom: 1px solid #eef1f6; flex-shrink: 0; flex-wrap: wrap; }
-.gw-stat { min-width: 132px; padding: 8px 12px; border-radius: 8px; background: #f7f9fd; display: flex; flex-direction: column; gap: 2px; }
+/* 右栏：整体概览。窄栏里竖排卡片，避免继续压在中间内容上方 */
+.gw-side { width: 208px; flex-shrink: 0; border-left: 1px solid #eef1f6; display: flex; flex-direction: column; background: #fcfdff; }
+.gw-side.collapsed { width: 26px; }
+.gw-side-head {
+  padding: 9px 10px; font-weight: 600; color: #5c6b80; border-bottom: 1px solid #eef1f6;
+  cursor: pointer; user-select: none; display: flex; align-items: center; gap: 4px; flex-shrink: 0;
+}
+.gw-side.collapsed .gw-side-head { padding: 9px 0; justify-content: center; border-bottom: none; }
+.gw-side-chev { font-size: 12px; color: #9aa6b6; }
+.gw-side-body { flex: 1; overflow: auto; padding: 8px; }
+.gw-stats { display: flex; flex-direction: column; gap: 6px; }
+.gw-stat { padding: 7px 9px; border-radius: 7px; background: #f4f7fc; display: flex; flex-direction: column; gap: 1px; }
 .gw-stat-label { font-size: 11px; color: #8b97a8; }
-.gw-stat-value { font-size: 18px; font-weight: 700; color: #1f2b3d; line-height: 1.2; }
+.gw-stat-value { font-size: 15px; font-weight: 700; color: #1f2b3d; line-height: 1.25; }
 .gw-stat-sub { font-size: 11px; color: #9aa6b6; }
 .gw-stat-sub.bad { color: #d9534f; }
 .gw-stat.is-warn { background: #fff7e8; }
 .gw-stat.is-warn .gw-stat-value { font-size: 15px; color: #b07d2f; }
-.gw-warn { padding: 6px 12px; font-size: 11px; color: #b07d2f; background: #fdf6e8; border-bottom: 1px solid #f5e7c9; }
+.gw-warn { margin-top: 8px; padding: 6px 8px; border-radius: 6px; font-size: 11px; line-height: 1.5; color: #b07d2f; background: #fdf6e8; }
+.gw-compact-note { margin-top: 8px; padding: 6px 8px; border-radius: 6px; font-size: 11px; line-height: 1.5; color: #4a6b8a; background: #eef4fb; }
 
 .gw-main { flex: 1; display: flex; min-height: 0; }
 .gw-list { width: 236px; flex-shrink: 0; border-right: 1px solid #eef1f6; display: flex; flex-direction: column; }
 .gw-list-head { padding: 9px 12px; font-weight: 600; border-bottom: 1px solid #eef1f6; color: #5c6b80; }
 .gw-list-head span { color: #9aa6b6; font-weight: 400; margin-left: 4px; }
+.gw-list-head { cursor: pointer; user-select: none; display: flex; align-items: center; gap: 4px; }
+.gw-list-head .gw-list-chev { margin-left: 0; font-size: 11px; }
+.gw-list.collapsed { width: 28px; }
+.gw-list.collapsed .gw-list-head { padding: 9px 4px; border-bottom: none; justify-content: center; }
+.gw-list.collapsed .gw-list-head > :not(.gw-list-chev) { display: none; }
 .gw-list-body { flex: 1; overflow: auto; padding: 6px; }
 .gw-item { padding: 7px 9px; border-radius: 7px; cursor: pointer; border: 1px solid transparent; }
 .gw-item:hover { background: #f7f9fd; }

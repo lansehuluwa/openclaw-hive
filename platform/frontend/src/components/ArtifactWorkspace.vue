@@ -1,17 +1,27 @@
 <template>
   <div class="artifact-workspace">
     <!-- ========== 第一栏：任务列表 ========== -->
-    <aside class="aw-pane aw-tasks">
+    <aside class="aw-pane aw-tasks" :class="{ 'is-collapsed': tasksCollapsed }">
       <div class="aw-pane-head">
         <div class="aw-pane-title">
-          任务列表 <span class="aw-count">{{ filteredTasks.length }}</span>
-          <el-button size="small" text :loading="loadingTasks" @click="loadTasks">
-            <el-icon><Refresh /></el-icon>
-          </el-button>
+          <!-- 折叠后整栏收成竖条：标题竖排、点击展开，把宽度让给预览区 -->
+          <el-tooltip :content="tasksCollapsed ? '展开任务列表' : '折叠任务列表'" placement="right">
+            <span class="aw-collapse-btn" @click="tasksCollapsed = !tasksCollapsed">
+              <el-icon><component :is="tasksCollapsed ? ArrowRight : ArrowLeft" /></el-icon>
+            </span>
+          </el-tooltip>
+          <template v-if="!tasksCollapsed">
+            任务列表 <span class="aw-count">{{ filteredTasks.length }}</span>
+            <el-button size="small" text :loading="loadingTasks" @click="loadTasks">
+              <el-icon><Refresh /></el-icon>
+            </el-button>
+          </template>
+          <span v-else class="aw-vtitle">任务列表 <span class="aw-count">{{ filteredTasks.length }}</span></span>
         </div>
-        <el-input v-model="taskKeyword" size="small" clearable placeholder="⌕ 搜索任务名称 / ID" />
+        <el-input v-if="!tasksCollapsed" v-model="taskKeyword" size="small" clearable
+          placeholder="⌕ 搜索任务名称 / ID" />
       </div>
-      <div class="aw-pane-body">
+      <div v-show="!tasksCollapsed" class="aw-pane-body">
         <div v-if="!tasks.length && !loadingTasks" class="aw-notice-sm">
           暂无可浏览的任务。实例还没产出交付物，或 complete.jsonl 尚未生成。
         </div>
@@ -30,7 +40,7 @@
           </div>
         </div>
       </div>
-      <div class="aw-pane-foot">
+      <div v-show="!tasksCollapsed" class="aw-pane-foot">
         <span v-if="tasks.length">
           已下载 {{ downloadedCount }} / 已完成 {{ completeCount }} / 共 {{ tasks.length }}
         </span>
@@ -40,14 +50,23 @@
     </aside>
 
     <!-- ========== 第二栏：文件导航 ========== -->
-    <section class="aw-pane aw-files">
+    <section class="aw-pane aw-files" :class="{ 'is-collapsed': filesCollapsed }">
       <div class="aw-pane-head">
         <div class="aw-pane-title">
-          文件导航
-          <el-button size="small" text :loading="loadingTree" @click="loadTree">
-            <el-icon><Refresh /></el-icon>
-          </el-button>
+          <el-tooltip :content="filesCollapsed ? '展开文件导航' : '折叠文件导航'" placement="right">
+            <span class="aw-collapse-btn" @click="filesCollapsed = !filesCollapsed">
+              <el-icon><component :is="filesCollapsed ? ArrowRight : ArrowLeft" /></el-icon>
+            </span>
+          </el-tooltip>
+          <template v-if="!filesCollapsed">
+            文件导航
+            <el-button size="small" text :loading="loadingTree" @click="loadTree">
+              <el-icon><Refresh /></el-icon>
+            </el-button>
+          </template>
+          <span v-else class="aw-vtitle">文件导航</span>
         </div>
+        <template v-if="!filesCollapsed">
         <div class="aw-crumb" :title="task">{{ task || '未选择任务' }}</div>
         <el-input v-model="keyword" size="small" clearable placeholder="⌕ 搜索文件名、扩展名">
           <template #prefix><el-icon><Search /></el-icon></template>
@@ -62,9 +81,10 @@
             {{ g.label }}<span v-if="g.count != null" class="aw-chip-count">{{ g.count }}</span>
           </button>
         </div>
+        </template>
       </div>
 
-      <div class="aw-pane-body" v-loading="loadingTree">
+      <div v-show="!filesCollapsed" class="aw-pane-body" v-loading="loadingTree">
         <div v-if="treeError" class="aw-notice-sm">{{ treeError }}</div>
         <div v-else-if="treeTruncated" class="aw-notice-sm">
           文件过多，列表已截断，仅显示部分交付物。请用「下载」获取完整内容。
@@ -116,6 +136,44 @@
           </div>
         </template>
 
+        <!-- PanguML 视图：按目录 → 会话列出训练窗口文件。
+             converted*.jsonl 与普通 jsonl 同扩展名，只按路径识别（logs/panguml），
+             解析出的会话在点开时才整体计算（见 openDeliverySession）。 -->
+        <template v-else-if="viewMode === 'panguml' && pangumlGroups.length">
+          <div v-for="g in pangumlGroups" :key="g.root" class="aw-file"
+            :class="{ active: isSelectedSession('panguml', g) }"
+            @click="openDeliverySession('panguml', g)">
+            <span class="aw-file-icon panguml">PM</span>
+            <span class="aw-file-body">
+              <span class="aw-file-name">{{ g.root }}</span>
+              <span class="aw-file-meta">
+                {{ g.windows }} 个窗口 · {{ g.files.length }} 个文件 · {{ fmtSize(g.total) }}
+              </span>
+            </span>
+          </div>
+        </template>
+
+        <!-- 会话视图：Roller / 旧交付物的 logs 目录，一个目录一份轨迹 -->
+        <template v-else-if="viewMode === 'sessions' && sessionGroups.length">
+          <div v-for="g in sessionGroups" :key="g.root" class="aw-file"
+            :class="{ active: isSelectedSession('sessions', g) }"
+            @click="openDeliverySession('sessions', g)">
+            <span class="aw-file-icon traj">💬</span>
+            <span class="aw-file-body">
+              <span class="aw-file-name">{{ g.root }}</span>
+              <span class="aw-file-meta">
+                {{ g.traj.length ? g.traj.join('、') : '仅元数据' }} · {{ fmtSize(g.total) }}
+              </span>
+            </span>
+          </div>
+        </template>
+
+        <div v-else-if="!loadingTree && task && (viewMode === 'panguml' || viewMode === 'sessions')"
+          class="aw-notice-sm">
+          {{ sessionLoading ? '正在解析会话…' : sessionError || (viewMode === 'panguml'
+            ? '该任务没有 PanguML 训练窗口文件（logs/panguml）' : '该任务没有 Roller / 旧格式会话目录') }}
+        </div>
+
         <div v-else-if="!loadingTree && task" class="aw-notice-sm">
           {{ keyword ? '没有匹配的文件' : '该任务没有文件' }}
         </div>
@@ -124,7 +182,38 @@
 
     <!-- ========== 第三栏：预览 ========== -->
     <main class="aw-pane aw-main">
-      <template v-if="selected">
+      <!-- 会话视图（PanguML / Roller）：轨迹区复用 TrajBlocks，右侧执行详情可收起。
+           与单文件预览互斥：selectedSession 非空时不走下面的文件预览分支。 -->
+      <template v-if="selectedSession">
+        <div class="aw-main-head">
+          <div class="aw-title">
+            <div class="aw-filename">{{ selectedSession.name }}</div>
+            <div class="aw-path" :title="selectedSession.root">
+              {{ task }}/{{ selectedSession.root }}
+            </div>
+          </div>
+          <div class="aw-actions">
+            <el-button size="small" @click="toggleInspector">
+              {{ inspectorOpen ? '收起详情' : '详情栏' }}
+            </el-button>
+            <el-button size="small" @click="full = !full">{{ full ? '退出全屏' : '全屏' }}</el-button>
+          </div>
+        </div>
+        <div class="aw-session" :class="{ 'is-full': full, 'no-inspector': !inspectorOpen }">
+          <PanguTraceView class="aw-session-main"
+            :session="selectedSession" :load-file="loadSessionFile"
+            :instance-id="props.instanceId" :task="task"
+            :loading="sessionLoading" :error="sessionError"
+            @window-change="onSessionWindowChange" />
+          <PanguInspector v-if="inspectorOpen" class="aw-session-side"
+            :session="selectedSession" :window="activeSessionWindow"
+            :raw-text="currentSessionRaw" :loading="sessionLoading"
+            :load-file="loadSessionFile"
+            @close="inspectorOpen = false" />
+        </div>
+      </template>
+
+      <template v-else-if="selected">
         <div class="aw-main-head">
           <div class="aw-title">
             <div class="aw-filename">{{ selected.name }}</div>
@@ -204,7 +293,8 @@
                  不再让用户对着整行 JSON 找 messages。 -->
             <GatewayViewer v-else-if="kind === 'gateway'" :key="selected.rel"
               :sources="gatewaySources" :focus-rel="selected.rel"
-              :truncated="gatewayTruncated" />
+              :truncated="gatewayTruncated" :compacted="gatewayCompacted"
+              :instance-id="props.instanceId" :task="task" />
 
             <!-- JSON：格式化 + 语法高亮。内容来自本实例的沙箱产出、已全部转义，
                  v-html 在这里是安全的（highlightJson 先 escapeHtml 再加 span）。 -->
@@ -278,12 +368,14 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Folder, Document, Search, Refresh, Box } from '@element-plus/icons-vue'
+import { Folder, Document, Search, Refresh, Box, ArrowLeft, ArrowRight } from '@element-plus/icons-vue'
 import api from '../api'
 import MarkdownView from './MarkdownView.vue'
 import TrajBlocks from './TrajBlocks.vue'
 import JsonlViewer from './JsonlViewer.vue'
 import GatewayViewer from './GatewayViewer.vue'
+import PanguTraceView from './pangu/PanguTraceView.vue'
+import PanguInspector from './pangu/PanguInspector.vue'
 import { detectTrajKind, parseTrajectory } from '../utils/trajectory.js'
 import { copyText } from '../utils/clipboard'
 import {
@@ -294,6 +386,10 @@ import {
 import {
   GATEWAY_INDEX_REL, fileLabelOf, isGatewayDataEntry, isGatewayEntry, isGatewayJsonl,
 } from '../utils/gateway'
+import {
+  PG_NAME, TRAJ_NAMES,
+  groupDeliverySessions, isCoreFile, isPanguJsonl, isPanguSegment, parsePanguSession, parseRollerSession,
+} from '../utils/panguml'
 
 const props = defineProps({
   instanceId: { type: String, required: true },
@@ -304,6 +400,10 @@ const props = defineProps({
 const VIEW_MODES = [
   { id: 'tree', label: '目录视图' },
   { id: 'group', label: '分组视图' },
+  // 新格式交付物（PanguML 训练窗口 / Roller 会话）不适合按扩展名归组：
+  // 一个会话由多个 jsonl 共同描述，只有按目录聚起来才能看出「窗口、分类、评价版」。
+  { id: 'panguml', label: 'PanguML' },
+  { id: 'sessions', label: '会话' },
 ]
 
 // 后端 /content 的 limit 上限（artifacts.py: Query(..., le=2000000)）。
@@ -317,6 +417,8 @@ const loadingTasks = ref(false)
 const loadingTree = ref(false)
 const requesting = ref('')
 
+const tasksCollapsed = ref(false)
+const filesCollapsed = ref(false)
 const viewMode = ref('tree')
 const groupFilter = ref('all')
 const collapsed = ref(new Set())
@@ -351,6 +453,41 @@ const pdfLoading = ref(false)
 // 这样左列表能覆盖整个任务，而不是只有当前文件里的那几条。
 const gatewaySources = ref([])
 const gatewayTruncated = ref(false)
+const gatewayCompacted = ref(0)
+
+// ── PanguML / 会话视图（新格式交付物） ─────────────────────────────────────
+// 两个视图共用一份「目录 → 文件」分组（groupDeliverySessions）。列表阶段只做
+// 纯路径分组、不读文件（converted*.jsonl 可达数 MB，一份交付物可能有几十个目录）；
+// 点开某个会话时才拉核心文件并整体解析，正文一律交给 TrajBlocks 渲染。
+const deliveryGroups = computed(() => groupDeliverySessions(flatEntries.value))
+const sessionLoading = ref(false)
+const sessionError = ref('')
+// 会话视图要预读的文件（首屏核心文件）；其余按需。
+const sessionCache = new Map()      // `${task}::${rel}` → { text, truncated }
+const CORE_MAX_BYTES = 8 * 1024 * 1024
+const PANGU_CORE_MAX_BYTES = 256 * 1024 * 1024
+const TRACE_HEAD_CHARS = 512 * 1024 // 只为识别 model，不读全文
+
+function matchKeyword (files) {
+  const kw = keyword.value.trim().toLowerCase()
+  if (!kw) return true
+  return files.some(f => `${f.name} ${f.rel}`.toLowerCase().includes(kw))
+}
+
+const pangumlGroups = computed(() => deliveryGroups.value.panguml
+  .filter(g => matchKeyword(g.files))
+  .map(g => ({
+    ...g,
+    windows: g.files.filter(f => PG_NAME.test(f.name)).length,
+    total: g.files.reduce((n, f) => n + (f.size || 0), 0),
+  })))
+const sessionGroups = computed(() => deliveryGroups.value.sessions
+  .filter(g => matchKeyword(g.files))
+  .map(g => ({
+    ...g,
+    traj: g.files.filter(f => TRAJ_NAMES.includes(f.name)).map(f => f.name),
+    total: g.files.reduce((n, f) => n + (f.size || 0), 0),
+  })))
 
 let assetBlobUrls = []
 
@@ -411,7 +548,6 @@ const isFillBody = computed(() =>
   tab.value === 'preview' && !previewError.value
   && ((kind.value === 'jsonl' && !isTrajView.value && !isEmptyText.value)
       || kind.value === 'gateway'))
-
 const trajHeader = computed(() => {
   if (!isTrajView.value) return ''
   const role = trajInfo.value.role === 'evaluator' ? 'evaluator' : 'assistant'
@@ -546,6 +682,10 @@ function selectTask(name, force = false) {
   if (name === task.value && !force) return
   task.value = name
   selected.value = null
+  // 会话视图的缓存按 task 分键，切任务时一并清掉，避免同名相对路径串味
+  selectedSession.value = null
+  sessionCache.clear()
+  sessionError.value = ''
   revokeBlob()
   clearPdfCache()
   resetPreview()
@@ -812,15 +952,231 @@ function resetPreview() {
   pdfLoading.value = false
   gatewaySources.value = []
   gatewayTruncated.value = false
+  gatewayCompacted.value = 0
 }
 
 async function onNodeClick(data) {
   if (data.is_dir) return
+  selectedSession.value = null
   selected.value = data
   tab.value = 'preview'
   revokeBlob()
   resetPreview()
   await loadPreview()
+}
+
+// ── PanguML / 会话视图 ─────────────────────────────────────────────────────
+// 一份会话由同目录下多个文件共同描述，点开时才拉核心文件并解析；
+// sft.jsonl / trace_sft.json / subagents.jsonl / trace.jsonl 全文留到用户真的
+// 需要时再读（loadSessionFile）。
+
+const selectedSession = ref(null)   // { kind:'panguml'|'sessions', ... }
+const inspectorOpen = ref(true)
+const activeSessionWindow = ref(null)
+const activeSessionEntry = ref(null)
+const currentSessionRaw = ref('')
+
+function isSelectedSession (kind, g) {
+  return !!selectedSession.value
+    && selectedSession.value.kind === kind
+    && selectedSession.value.root === g.root
+}
+
+function sessionCacheKey (rel) { return `${task.value}::${rel}` }
+
+/**
+ * 读一个会话文件。首屏核心文件整体读（后端上限 200 万字符）；
+ * trace.jsonl 只取开头用于识别 model；其余文件点开某个 tab 时再读全文。
+ * @returns {Promise<{text: string, truncated: boolean}>}
+ */
+async function loadSessionFile (rel, opts = {}) {
+  const key = sessionCacheKey(rel)
+  const cached = sessionCache.get(key)
+  if (cached && !opts.force) return cached
+  // PanguML 窗口文件：同网关日志的做法，后端逐行解析 + 字段级压缩（内联图片换
+  // 定位标记、长字符串保留头尾），压缩后仍超响应体时按 next_row 续拉。
+  // 不能再走 /content 的 2M 字符分页：完整窗口单行含图片时会被切半，JSON.parse
+  // 失败，前端就报「无法读取 xxx 第 1 行，已跳过」。
+  if (isPanguSegment(rel)) {
+    // 分段 SFT 单个 JSON 对象，含图片时同样会超 /content 上限：走后端压缩后的
+    // 单对象接口（/pangu/file 对 .json 返回 row）。
+    const res = await api.get(`/artifacts/${props.instanceId}/pangu/file`, {
+      params: { task: task.value, file: rel, row_offset: 0 }, silent: true,
+    })
+    const text = res.row == null ? '' : JSON.stringify(res.row)
+    const value = { text, truncated: !!res.truncated_file, total: text.length }
+    sessionCache.set(key, value)
+    return value
+  }
+  if (isPanguJsonl(rel)) {
+    const rows = []
+    let next = 0
+    let bad = 0
+    let truncatedFile = false
+    while (next != null) {
+      const res = await api.get(`/artifacts/${props.instanceId}/pangu/file`, {
+        params: { task: task.value, file: rel, row_offset: next || 0 }, silent: true,
+      })
+      rows.push(...(res.rows || []))
+      bad += Number(res.bad_lines) || 0
+      truncatedFile = truncatedFile || !!res.truncated_file
+      next = res.next_row
+    }
+    const text = rows.map(r => JSON.stringify(r)).join('\n')
+    const value = { text, truncated: truncatedFile, total: text.length, bad }
+    sessionCache.set(key, value)
+    return value
+  }
+  const params = { task: task.value, key: rel, limit: opts.limit || CONTENT_MAX_CHARS }
+  if (opts.offset) params.offset = opts.offset
+  const res = await api.get(`/artifacts/${props.instanceId}/content`, { params, silent: true })
+  const value = {
+    text: res.text || '',
+    truncated: !!(res.has_more || res.truncated_file),
+    total: res.total_chars ?? 0,
+  }
+  // 只截了开头的不进缓存：之后要全文时还得重新请求
+  if (!opts.offset) sessionCache.set(key, value)
+  return value
+}
+
+// 一个会话要先拉哪些文件：核心文件全拉，trace.jsonl 只取头。
+async function prefetchSession (files) {
+  const core = files.filter(f => isCoreFile(f.name))
+  const trace = files.find(f => /^trace\.jsonl$/i.test(f.name))
+  // converted*.jsonl 走后端压缩后返回（图片/长文本已瘦身），按原文件大小算会误判
+  // 超限而跳过整份窗口文件；两类文件各自计预算，不能拿累计字节和另一类的上限比。
+  let panguBytes = 0
+  let otherBytes = 0
+  const picked = []
+  for (const f of core) {
+    const isPangu = isPanguJsonl(f.path)
+    const size = f.size || 0
+    if (isPangu ? panguBytes + size > PANGU_CORE_MAX_BYTES
+      : otherBytes + size > CORE_MAX_BYTES) break
+    if (isPangu) panguBytes += size
+    else otherBytes += size
+    picked.push(f)
+  }
+  const degraded = picked.length < core.length
+  await Promise.all(picked.map(f => loadSessionFile(f.path).catch(() => null)))
+  if (trace) {
+    const head = await loadSessionFile(trace.path, { limit: TRACE_HEAD_CHARS, offset: 0 })
+      .catch(() => null)
+    if (head) sessionCache.set(sessionCacheKey(trace.path), head)
+  }
+  return degraded
+}
+
+// 同一任务目录下的 Roller 与 PanguML 会话互为 peer（viewer 的 origins 配对）：
+// 时间线里 R 段（Roller 分段）与 P 窗（PanguML 窗口）才能对照着看。
+function taskDirOf (root) {
+  return String(root || '').replace(/(^|\/)(?:logs\/)?(?:roller|panguml)\/$/i, '$1')
+}
+function findPeerGroup (kind, root) {
+  const dir = taskDirOf(root)
+  const list = kind === 'panguml' ? deliveryGroups.value.sessions : deliveryGroups.value.panguml
+  return list.find(g => taskDirOf(g.root) === dir) || null
+}
+async function loadPeerSession (kind, root) {
+  const group = findPeerGroup(kind, root)
+  if (!group) return null
+  try {
+    const files = group.files.map(f => ({ path: f.rel, name: f.name, size: f.size }))
+    await prefetchSession(files)
+    const withText = (await Promise.all(files.map(async f => {
+      if (!isCoreFile(f.name)) return null
+      const got = await loadSessionFile(f.path).catch(() => null)
+      return got ? { ...f, text: got.text } : null
+    }))).filter(Boolean)
+    if (kind === 'panguml') {
+      const parsed = parseRollerSession(group.root, withText)
+      parsed.kind = 'sessions'
+      parsed.root = group.root
+      return parsed
+    }
+    const { sessions } = parsePanguSession(group.root, withText)
+    if (!sessions.length) return null
+    const merged = sessions.length === 1 ? sessions[0] : { ...sessions[0], pg: sessions.flatMap(x => x.pg) }
+    merged.kind = 'panguml'
+    merged.root = group.root
+    merged.windows = merged.pg.length
+    return merged
+  } catch { return null }
+}
+
+async function openDeliverySession (kind, s) {
+  sessionLoading.value = true
+  sessionError.value = ''
+  selectedSession.value = null
+  activeSessionWindow.value = null
+  activeSessionEntry.value = null
+  currentSessionRaw.value = ''
+  revokeBlob()
+  try {
+    const files = s.files.map(f => ({ path: f.rel, name: f.name, size: f.size }))
+    const degraded = await prefetchSession(files)
+    const loaded = await Promise.all(files.map(async f => {
+      if (!isCoreFile(f.name)) return null
+      const got = await loadSessionFile(f.path).catch(() => null)
+      return got ? { ...f, text: got.text } : null
+    }))
+    const withText = loaded.filter(Boolean)
+    if (kind === 'panguml') {
+      const root = s.root
+      const { sessions } = parsePanguSession(root, withText)
+      if (!sessions.length) {
+        sessionError.value = '无法解析该目录下的 PanguML 文件'
+        return
+      }
+      const merged = sessions.length === 1 ? sessions[0] : { ...sessions[0], pg: sessions.flatMap(x => x.pg) }
+      merged.kind = 'panguml'
+      merged.root = root
+      merged.windows = merged.pg.length
+      merged.degraded = degraded
+      if (degraded) {
+        merged.readError = [merged.readError,
+          `核心文件总量超过上限，仅加载了前 ${withText.length} 个，可能缺少窗口`].filter(Boolean).join('　')
+      }
+      selectedSession.value = merged
+    } else {
+      const parsed = parseRollerSession(s.root, withText)
+      parsed.degraded = degraded
+      selectedSession.value = parsed
+      // 详情栏的 JSON tab 用 ACTF 原文（Roller 没有窗口概念，emit 不会带 entry）
+      const actf = withText.find(f => /^trace_actf\.json$/i.test(f.name))
+      if (actf) currentSessionRaw.value = actf.text
+    }
+    // 配对同一任务的另一个格式（Roller ↔ PanguML），时间线 R/P 对照用；失败不影响主视图
+    const peer = await loadPeerSession(kind, s.root)
+    if (peer && selectedSession.value && selectedSession.value.root === s.root) {
+      selectedSession.value = { ...selectedSession.value, peer }
+    }
+    tab.value = 'preview'
+    // 详情栏首屏：PanguTraceView 挂载后也会 emit 一次，但解析完成到挂载之间
+    // 右侧是空的，这里先把第一个窗口交给它，避免「左边有心跳、右边一片空白」。
+    if (kind === 'panguml') {
+      const first = selectedSession.value.pg[0]
+      if (first) await onSessionWindowChange(first, first.entries[0])
+    }
+  } catch (e) {
+    sessionError.value = e?.response?.data?.detail || e?.message || '会话加载失败'
+  } finally {
+    sessionLoading.value = false
+  }
+}
+
+function toggleInspector () { inspectorOpen.value = !inspectorOpen.value }
+
+async function onSessionWindowChange (w, entry) {
+  activeSessionWindow.value = w || null
+  activeSessionEntry.value = entry || null
+  currentSessionRaw.value = ''
+  const picked = entry || w?.entries?.[0]
+  if (!picked) return
+  const got = await loadSessionFile(picked.item.path).catch(() => null)
+  if (!got) return
+  currentSessionRaw.value = got.text.slice(picked.start, picked.end)
 }
 
 async function loadPreview() {
@@ -874,51 +1230,47 @@ async function loadPreview() {
 }
 
 // ── 本地网关数据源 ─────────────────────────────────────────────────────────
-// 一次把同 task 的 index.jsonl + 各小时 data/*.jsonl 拉齐，交给 GatewayViewer。
-// 上限按「文件数 + 字节数」双重约束：网关日志单文件实测 0.5–1 MB，
-// 长任务按小时切分后可能有几十个文件，全拉会拖慢首屏。
-const GW_MAX_FILES = 24
-const GW_MAX_BYTES = 6 * 1024 * 1024
-
+// 一次把同 task 的网关日志交给后端 /gateway：后端读本地全量、逐行解析并做字段级
+// 压缩（内联图片换成定位标记，超长字符串保留头尾），不再走 /content 的 2M 字符
+// 分页——长会话单行 1MB+ 会被切成半个 JSON，后半段请求全部退化成「仅索引」。
+// 压缩后仍超响应体时后端给 next_row，这里自动按行续拉。
 async function loadGatewaySources() {
   const selectedRel = selected.value?.rel || ''
-  const files = flatEntries.value.filter(e => isGatewayJsonl(e.rel))
-  const index = files.find(f => f.rel === GATEWAY_INDEX_REL) || null
-  const data = files.filter(f => f.rel !== GATEWAY_INDEX_REL)
-
-  const picked = []
-  const chosen = new Set()
-  let bytes = index?.size || 0
-
-  // 用户点开的文件必须纳入，即便它落在后面的截断边界之外
-  const first = data.find(f => f.rel === selectedRel)
-  if (first) { picked.push(first); chosen.add(first.rel); bytes += first.size || 0 }
-
-  for (const f of data) {
-    if (chosen.has(f.rel)) continue
-    if (picked.length >= GW_MAX_FILES || bytes + (f.size || 0) > GW_MAX_BYTES) {
-      gatewayTruncated.value = true
-      break
-    }
-    picked.push(f)
-    chosen.add(f.rel)
-    bytes += f.size || 0
+  const res = await api.get(`/artifacts/${props.instanceId}/gateway`, {
+    params: { task: task.value }, silent: true,
+  })
+  const truncatedFiles = new Set(res.truncated_files || [])
+  const sources = []
+  if (Array.isArray(res.index)) {
+    sources.push({ rel: GATEWAY_INDEX_REL, rows: res.index, badLines: 0, truncatedFile: false })
   }
-  picked.sort((a, b) => a.rel.localeCompare(b.rel))
-  const ordered = [...(index ? [index] : []), ...picked]
-
-  const sources = await Promise.all(ordered.map(async f => {
-    const res = await api.get(`/artifacts/${props.instanceId}/content`, {
-      params: { task: task.value, key: f.rel, limit: CONTENT_MAX_CHARS }, silent: true,
+  for (const f of res.files || []) {
+    let rows = Array.isArray(f.rows) ? f.rows.slice() : []
+    let next = f.next_row
+    let badLines = Number(f.bad_lines) || 0
+    // 还要续拉的 data 文件：按行分页拉完
+    while (next != null) {
+      const more = await api.get(`/artifacts/${props.instanceId}/gateway/more`, {
+        params: { task: task.value, file: f.rel, row_offset: next }, silent: true,
+      })
+      rows = rows.concat(more.rows || [])
+      badLines += Number(more.bad_lines) || 0
+      next = more.next_row
+    }
+    sources.push({
+      rel: f.rel,
+      rows,
+      badLines,
+      truncatedFile: truncatedFiles.has(f.rel) || !!f.truncated_file,
     })
-    if (res.has_more || res.truncated_file) gatewayTruncated.value = true
-    return { rel: f.rel, text: res.text || '' }
-  }))
+  }
   gatewaySources.value = sources
+  gatewayTruncated.value = !!res.truncated_files?.length
+  gatewayCompacted.value = Number(res.compacted_fields) || 0
 
   // 「原始内容」tab 仍显示当前点开的那个文件
   const cur = sources.find(s => s.rel === selectedRel)
-  text.value = cur?.text || ''
+  text.value = cur?.rows ? `共 ${cur.rows.length} 行，请切到「网关」视图查看` : ''
   source.value = text.value
 }
 
@@ -1045,6 +1397,22 @@ onBeforeUnmount(() => { stopPoll(); revokeBlob(); clearPdfCache() })
 .aw-pane + .aw-pane { border-left: 1px solid var(--el-border-color-lighter, #ebeef5); }
 .aw-tasks { width: 258px; flex-shrink: 0; }
 .aw-files { width: 310px; flex-shrink: 0; }
+/* 横向折叠：整栏收成 30px 竖条（标题竖排），把宽度让给预览区。
+   右侧预览区是 flex:1，栏宽一变就自动重排，不需要额外改布局。 */
+.aw-pane.is-collapsed { width: 30px; }
+.aw-pane.is-collapsed .aw-pane-head { padding: 8px 4px; align-items: center; }
+.aw-pane.is-collapsed .aw-pane-title { flex-direction: column; gap: 8px; }
+.aw-collapse-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; border-radius: 4px; cursor: pointer;
+  color: #8b97a8; font-size: 12px; flex-shrink: 0;
+}
+.aw-collapse-btn:hover { background: #eef2f8; color: var(--el-color-primary, #409eff); }
+.aw-vtitle {
+  writing-mode: vertical-rl; text-orientation: mixed; letter-spacing: 1px;
+  font-size: 12px; font-weight: 600; color: #7c8a9e; white-space: nowrap;
+}
+.aw-vtitle .aw-count { writing-mode: horizontal-tb; padding: 1px 4px; font-size: 10px; }
 .aw-main { flex: 1; min-height: 0; overflow: hidden; }
 
 .aw-pane-head {
@@ -1155,6 +1523,22 @@ onBeforeUnmount(() => { stopPoll(); revokeBlob(); clearPdfCache() })
 .aw-body.is-fill { overflow: hidden; padding: 0; }
 .aw-body.is-full { position: fixed; inset: 0; z-index: 2000; background: #fff; padding: 12px; }
 .aw-body.is-full.is-frame { padding: 0; }
+/* 会话视图：左轨迹 + 右详情栏，各自内部滚动；详情栏可收起（no-inspector）。
+   高度必须显式给满，否则里面 TrajBlocks 的滚动区与 iframe 型预览一样会退化成 150px。 */
+.aw-session {
+  flex: 1 1 auto; min-height: 0; display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 34%);
+}
+.aw-session.no-inspector { grid-template-columns: minmax(0, 1fr); }
+.aw-session-main { min-width: 0; min-height: 0; display: flex; }
+.aw-session-side { min-width: 0; min-height: 0; display: flex; }
+.aw-session-main > * { flex: 1; min-width: 0; }
+.aw-session.is-full { position: fixed; inset: 0; z-index: 2000; background: #fff; }
+@media (max-width: 1100px) {
+  .aw-session { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(220px, 40%); }
+  .aw-session.no-inspector { grid-template-rows: minmax(0, 1fr); }
+  .aw-session-side { border-top: 1px solid #edf0f5; }
+}
 /* office 预览多包了一层 div：不给它高度的话，里面 iframe 的 height:100% 无处可依，
    会退回到浏览器默认的 150px —— 表现就是幻灯片只在顶上露出一条。 */
 .aw-office { height: 100%; }

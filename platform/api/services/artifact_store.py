@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -214,6 +215,441 @@ def read_text_slice(path: str, offset: int = 0, limit: int = 200_000) -> dict:
         "total_chars": total,
         "truncated_file": truncated_file,
     }
+
+
+# ── 网关日志（llm_proxy_lite）压缩机 ────────────────────────────────────────
+# 网关 data/*.jsonl 每行都是带完整上下文（messages、tools、SSE chunks）的一次请求，
+# 长会话单行可达 1MB+（内联 base64 图片 + 多轮 tool 结果）。原样返回前端会撞
+# CONTENT_MAX_CHARS（200 万字符）被截半行 → JSON 解析失败 → 后半段请求退化成「仅索引」。
+# 这里在内存里读全量并做字段级瘦身：图片换成指向 /gateway/image 的定位标记，
+# 超长字符串保留头尾并注明省略字数；返回结构化的行，不再走 read_text_slice。
+
+GATEWAY_DATA_RE = re.compile(r"^logs_proxy/traj/data/([^/]+)\.jsonl$")
+GATEWAY_INDEX_REL = "logs_proxy/traj/index.jsonl"
+GATEWAY_TEXT_LIMIT = 1000
+GATEWAY_TEXT_TAIL = 200
+GATEWAY_ROW_MAX_CHARS = 8 * 1024 * 1024
+
+
+def _is_image_data_uri(s) -> bool:
+    return isinstance(s, str) and s.startswith("data:image/") and ";base64," in s[:120]
+
+
+def _image_marker(uri: str, row_idx: int, msg_idx, block_idx) -> dict:
+    mime = uri[5:uri.index(";base64,")]
+    payload = uri.split(",", 1)[1] if "," in uri else ""
+    return {"__gateway_image__": {
+        "chars": len(uri),
+        "bytes": len(payload) * 3 // 4,
+        "mime": mime,
+        "sha": hashlib.sha1(uri.encode("utf-8", "replace")).hexdigest()[:12],
+        "row": row_idx,
+        "msg": msg_idx,
+        "block": block_idx,
+    }}
+
+
+def compact_gateway_row(row: dict, row_idx: int = 0,
+                        text_limit: int = GATEWAY_TEXT_LIMIT) -> tuple[dict, dict]:
+    """字段级瘦身一行网关正文（返回 (新行, 统计)）。"""
+    stats = {"compacted_fields": 0, "removed_chars": 0, "images": 0}
+
+    def clip(s: str) -> str:
+        n = len(s) - text_limit - GATEWAY_TEXT_TAIL
+        stats["compacted_fields"] += 1
+        stats["removed_chars"] += n
+        return (s[:text_limit] + f"…[已省略 {n} 字符]…" + s[-GATEWAY_TEXT_TAIL:])
+
+    def walk(v, path: tuple):
+        if _is_image_data_uri(v):
+            msg_idx = block_idx = None
+            if "messages" in path:
+                mi = path.index("messages")
+                if mi + 1 < len(path) and isinstance(path[mi + 1], int):
+                    msg_idx = path[mi + 1]
+                if mi + 2 < len(path) and path[mi + 2] == "content" \
+                        and mi + 3 < len(path) and isinstance(path[mi + 3], int):
+                    block_idx = path[mi + 3]
+            stats["images"] += 1
+            stats["compacted_fields"] += 1
+            stats["removed_chars"] += len(v)
+            return _image_marker(v, row_idx, msg_idx, block_idx)
+        if isinstance(v, str):
+            return clip(v) if len(v) > text_limit + GATEWAY_TEXT_TAIL else v
+        if isinstance(v, list):
+            return [walk(x, path + (i,)) for i, x in enumerate(v)]
+        if isinstance(v, dict):
+            # req.tools 的定义本身有语义、体积也不大，整段不裁
+            if path and path[-1] == "tools":
+                return v
+            return {k: walk(val, path + (k,)) for k, val in v.items()}
+        return v
+
+    return walk(row, ()), stats
+
+
+def list_gateway_files(task_dir: str) -> list[str]:
+    """task 目录下网关候选文件（索引 + 各小时 data），按 rel 排序。"""
+    out = []
+    try:
+        if os.path.isfile(os.path.join(task_dir, *GATEWAY_INDEX_REL.split("/"))):
+            out.append(GATEWAY_INDEX_REL)
+        data_dir = os.path.join(task_dir, "logs_proxy", "traj", "data")
+        for name in sorted(os.listdir(data_dir)):
+            rel = f"logs_proxy/traj/data/{name}"
+            if GATEWAY_DATA_RE.match(rel) and os.path.isfile(os.path.join(data_dir, name)):
+                out.append(rel)
+    except OSError:
+        pass
+    return out
+
+
+def read_gateway_file(path: str, rel: str, row_offset: int = 0,
+                      text_limit: int = GATEWAY_TEXT_LIMIT,
+                      max_chars: int = GATEWAY_ROW_MAX_CHARS,
+                      compact: bool = True) -> dict:
+    """读一个网关 JSONL 文件，逐行解析（可选压缩），超大时按行分页。"""
+    size = os.path.getsize(path)
+    truncated_file = size > TEXT_MAX_BYTES
+    with open(path, "rb") as f:
+        if truncated_file:
+            # 只取尾部；丢掉第一段半行，避免解析到半个 JSON
+            f.seek(size - TEXT_MAX_BYTES)
+            data = f.read().split(b"\n", 1)[1]
+        else:
+            data = f.read()
+    text = data.decode("utf-8", "replace")
+
+    total_lines = 0
+    bad_lines = 0
+    rows = []
+    used = 0
+    next_offset = None
+    stats = {"compacted_fields": 0, "removed_chars": 0, "images": 0}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        idx = total_lines
+        total_lines += 1
+        if idx < row_offset:
+            continue
+        try:
+            row = json.loads(line)
+        except Exception:
+            bad_lines += 1
+            continue
+        if not isinstance(row, dict):
+            bad_lines += 1
+            continue
+        if compact:
+            row, st = compact_gateway_row(row, idx, text_limit)
+            for k in stats:
+                stats[k] += st[k]
+        n = len(json.dumps(row, ensure_ascii=False)) if compact else len(line)
+        if rows and used + n > max_chars:
+            next_offset = idx
+            break
+        rows.append(row)
+        used += n
+    return {
+        "rel": rel,
+        "size": size,
+        "total_lines": total_lines,
+        "rows": rows,
+        "bad_lines": bad_lines,
+        "truncated_file": truncated_file,
+        "next_row": next_offset,
+        "stats": stats,
+    }
+
+
+def gateway_image_bytes(path: str, row_idx: int, msg_idx: int, block_idx: int) -> tuple[str, bytes]:
+    """从网关 data 文件里按 (row, msg, block) 取回内联图片的原始字节。"""
+    with open(path, "rb") as f:
+        for i, raw in enumerate(f):
+            if i != row_idx:
+                continue
+            row = json.loads(raw.decode("utf-8", "replace"))
+            blocks = row.get("req", {}).get("messages", [])
+            if not (0 <= msg_idx < len(blocks)):
+                raise KeyError("message 不存在")
+            content = blocks[msg_idx].get("content")
+            if not isinstance(content, list) or not (0 <= block_idx < len(content)):
+                raise KeyError("block 不存在")
+            blk = content[block_idx]
+            uri = ""
+            if isinstance(blk, dict):
+                if blk.get("type") == "image_url":
+                    iu = blk.get("image_url")
+                    uri = iu.get("url", "") if isinstance(iu, dict) else str(iu or "")
+                elif blk.get("type") == "image":
+                    src = blk.get("source") if isinstance(blk.get("source"), dict) else {}
+                    uri = src.get("data") or blk.get("data") or ""
+                    if uri and not uri.startswith("data:") and src.get("media_type"):
+                        uri = f"data:{src['media_type']};base64,{uri}"
+            if not _is_image_data_uri(uri):
+                raise KeyError("该 block 不是内联图片")
+            header, payload = uri.split(",", 1)
+            return header[len("data:"):].split(";", 1)[0] or "application/octet-stream", \
+                base64.b64decode(payload)
+    raise KeyError("row 不存在")
+
+
+# ── PanguML 交付物（logs/panguml/converted*.jsonl）────────────────────────
+# 与网关同一思路：窗口行 = 完整上下文，内联 base64 图片 / 长字符串会让单行
+# 轻松超过 /content 的 2M 字符上限，前端按行切会被切半行 → JSON.parse 失败，
+# 表现为「无法读取 xxx 第 1 行，已跳过」。这里读全量、逐行解析并做字段级
+# 瘦身（图片换定位标记，超长字符串保留头尾），压缩后仍超响应体时按行续拉；
+# 原图由 /pangu/image 按 (row, msg, block) 取回。
+
+PANGU_NAME_RE = re.compile(
+    r"^converted(?:_(?:fold|l1|truncated))?(?:_with_eval)?\.jsonl$", re.I)
+PANGU_JSONL_RE = re.compile(
+    r"(^|/)logs/panguml/(?:rules/[^/]+/)?converted(?:_(?:fold|l1|truncated))?"
+    r"(?:_with_eval)?\.jsonl$", re.I)
+PANGU_TEXT_LIMIT = 1000
+PANGU_TEXT_TAIL = 200
+PANGU_ROW_MAX_CHARS = 8 * 1024 * 1024
+# 单个窗口文件超过这个大小只读尾部并丢第一段半行（与网关一致，但阈值放宽：
+# fold 文件本身就是几十 MB 的完整上下文）
+PANGU_FILE_MAX_BYTES = 128 * 1024 * 1024
+
+
+def is_pangu_jsonl(rel: str) -> bool:
+    r = clean_rel(rel)
+    return bool(PANGU_JSONL_RE.search(r)) or bool(PANGU_NAME_RE.match(r.rsplit("/", 1)[-1]))
+
+
+def _pangu_msg_block(path: tuple):
+    msg_idx = block_idx = None
+    if "messages" in path:
+        mi = path.index("messages")
+        if mi + 1 < len(path) and isinstance(path[mi + 1], int):
+            msg_idx = path[mi + 1]
+        if mi + 2 < len(path) and path[mi + 2] == "content" \
+                and mi + 3 < len(path) and isinstance(path[mi + 3], int):
+            block_idx = path[mi + 3]
+    return msg_idx, block_idx
+
+
+def _pangu_image_marker(mime: str, payload: str, row_idx: int,
+                        msg_idx, block_idx) -> dict:
+    return {"__pangu_image__": {
+        "chars": len(payload),
+        "bytes": len(payload) * 3 // 4,
+        "mime": mime,
+        "sha": hashlib.sha1(payload.encode("utf-8", "replace")).hexdigest()[:12],
+        "row": row_idx,
+        "msg": msg_idx,
+        "block": block_idx,
+    }}
+
+
+def _pangu_image_part(v: dict, row_idx: int, msg_idx, block_idx):
+    """识别一个图片 part，返回定位标记；不是内联图片返回 None。"""
+    typ = v.get("type")
+    uri = ""
+    if typ in ("image_url", "input_image"):
+        iu = v.get("image_url") if "image_url" in v else v.get("url")
+        if isinstance(iu, dict):
+            iu = iu.get("url")
+        if isinstance(iu, str):
+            uri = iu
+    elif typ == "image":
+        src = v.get("source") if isinstance(v.get("source"), dict) else None
+        if src and isinstance(src.get("data"), str):
+            mime = src.get("media_type") or src.get("mime_type") or "image/png"
+            data = src["data"]
+            if data.startswith("data:"):
+                uri = data
+            else:
+                return _pangu_image_marker(mime, data, row_idx, msg_idx, block_idx)
+        elif isinstance(v.get("data"), str):
+            data = v["data"]
+            if data.startswith("data:"):
+                uri = data
+            else:
+                mime = v.get("media_type") or v.get("mime_type") or "image/png"
+                return _pangu_image_marker(mime, data, row_idx, msg_idx, block_idx)
+        elif isinstance(v.get("url"), str):
+            uri = v["url"]
+    if _is_image_data_uri(uri):
+        mime = uri[5:uri.index(";base64,")]
+        payload = uri.split(",", 1)[1] if "," in uri else ""
+        return _pangu_image_marker(mime, payload, row_idx, msg_idx, block_idx)
+    return None
+
+
+def compact_pangu_row(row: dict, row_idx: int = 0,
+                      text_limit: int = PANGU_TEXT_LIMIT) -> tuple[dict, dict]:
+    """字段级瘦身一行 PanguML 窗口（返回 (新行, 统计)）。"""
+    stats = {"compacted_fields": 0, "removed_chars": 0, "images": 0}
+
+    def clip(s: str) -> str:
+        n = len(s) - text_limit - PANGU_TEXT_TAIL
+        stats["compacted_fields"] += 1
+        stats["removed_chars"] += n
+        return s[:text_limit] + f"…[已省略 {n} 字符]…" + s[-PANGU_TEXT_TAIL:]
+
+    def walk(v, path: tuple):
+        if _is_image_data_uri(v):
+            msg_idx, block_idx = _pangu_msg_block(path)
+            stats["images"] += 1
+            stats["compacted_fields"] += 1
+            stats["removed_chars"] += len(v)
+            payload = v.split(",", 1)[1] if "," in v else ""
+            mime = v[5:v.index(";base64,")]
+            return _pangu_image_marker(mime, payload, row_idx, msg_idx, block_idx)
+        if isinstance(v, str):
+            return clip(v) if len(v) > text_limit + PANGU_TEXT_TAIL else v
+        if isinstance(v, list):
+            return [walk(x, path + (i,)) for i, x in enumerate(v)]
+        if isinstance(v, dict):
+            if path and path[-1] == "tools":
+                return v
+            msg_idx, block_idx = _pangu_msg_block(path)
+            marker = _pangu_image_part(v, row_idx, msg_idx, block_idx)
+            if marker is not None:
+                stats["images"] += 1
+                stats["compacted_fields"] += 1
+                stats["removed_chars"] += len(json.dumps(v, ensure_ascii=False))
+                return marker
+            return {k: walk(val, path + (k,)) for k, val in v.items()}
+        return v
+
+    return walk(row, ()), stats
+
+
+def read_pangu_file(path: str, rel: str, row_offset: int = 0,
+                    text_limit: int = PANGU_TEXT_LIMIT,
+                    max_chars: int = PANGU_ROW_MAX_CHARS,
+                    compact: bool = True) -> dict:
+    """读一个 PanguML converted*.jsonl，逐行解析（可选压缩），超大时按行分页。"""
+    size = os.path.getsize(path)
+    truncated_file = size > PANGU_FILE_MAX_BYTES
+    with open(path, "rb") as f:
+        if truncated_file:
+            # 只取尾部；丢掉第一段半行，避免解析到半个 JSON
+            f.seek(size - PANGU_FILE_MAX_BYTES)
+            data = f.read().split(b"\n", 1)[1]
+        else:
+            data = f.read()
+    text = data.decode("utf-8", "replace")
+
+    total_lines = 0
+    bad_lines = 0
+    rows = []
+    used = 0
+    next_offset = None
+    stats = {"compacted_fields": 0, "removed_chars": 0, "images": 0}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        idx = total_lines
+        total_lines += 1
+        if idx < row_offset:
+            continue
+        try:
+            row = json.loads(line)
+        except Exception:
+            bad_lines += 1
+            continue
+        if not isinstance(row, dict):
+            bad_lines += 1
+            continue
+        if compact:
+            row, st = compact_pangu_row(row, idx, text_limit)
+            for k in stats:
+                stats[k] += st[k]
+        n = len(json.dumps(row, ensure_ascii=False)) if compact else len(line)
+        if rows and used + n > max_chars:
+            next_offset = idx
+            break
+        rows.append(row)
+        used += n
+    return {
+        "rel": rel,
+        "size": size,
+        "total_lines": total_lines,
+        "rows": rows,
+        "bad_lines": bad_lines,
+        "truncated_file": truncated_file,
+        "next_row": next_offset,
+        "stats": stats,
+    }
+
+
+PANGU_SEGMENT_RE = re.compile(r"(^|/)sft_segments/\d+\.json$", re.I)
+
+
+def is_pangu_json(rel: str) -> bool:
+    """分段 SFT 单文件（sft_segments/<n>.json）：单个 JSON 对象，非 JSONL。"""
+    return bool(PANGU_SEGMENT_RE.search(clean_rel(rel)))
+
+
+def read_pangu_json(path: str, rel: str,
+                    text_limit: int = PANGU_TEXT_LIMIT) -> dict:
+    """读一个分段 SFT JSON，做与窗口行相同的字段级瘦身（图片换定位标记）。"""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        raw = f.read()
+    row = json.loads(raw.decode("utf-8", "replace").lstrip("\ufeff"))
+    if not isinstance(row, dict):
+        raise ValueError("不是 JSON 对象")
+    row, stats = compact_pangu_row(row, 0, text_limit)
+    return {"rel": rel, "size": size, "row": row, "truncated_file": False,
+            "stats": stats}
+
+
+def pangu_image_bytes(path: str, row_idx: int, msg_idx: int,
+                      block_idx: int) -> tuple[str, bytes]:
+    """从 PanguML converted 文件按 (row, msg, block) 取回内联图片原始字节。"""
+    if path.lower().endswith(".json"):
+        with open(path, "rb") as f:
+            row = json.loads(f.read().decode("utf-8", "replace").lstrip("\ufeff"))
+        return _pangu_row_image(row, msg_idx, block_idx)
+    with open(path, "rb") as f:
+        seen = -1
+        for raw in f:
+            line = raw.decode("utf-8", "replace")
+            if not line.strip():
+                continue
+            seen += 1
+            if seen != row_idx:
+                continue
+            row = json.loads(line)
+            return _pangu_row_image(row, msg_idx, block_idx)
+    raise KeyError("row 不存在")
+
+
+def _pangu_row_image(row: dict, msg_idx: int, block_idx: int) -> tuple[str, bytes]:
+    messages = row.get("messages")
+    if not isinstance(messages, list) or not (0 <= msg_idx < len(messages)):
+        raise KeyError("message 不存在")
+    content = messages[msg_idx].get("content") \
+        if isinstance(messages[msg_idx], dict) else None
+    if not isinstance(content, list) or not (0 <= block_idx < len(content)):
+        raise KeyError("block 不存在")
+    blk = content[block_idx]
+    uri = ""
+    if isinstance(blk, dict):
+        typ = blk.get("type")
+        if typ in ("image_url", "input_image"):
+            iu = blk.get("image_url") if "image_url" in blk else blk.get("url")
+            uri = iu.get("url", "") if isinstance(iu, dict) else str(iu or "")
+        elif typ == "image":
+            src = blk.get("source") if isinstance(blk.get("source"), dict) else {}
+            data = src.get("data") or blk.get("data") or ""
+            if data and not str(data).startswith("data:"):
+                mime = src.get("media_type") or src.get("mime_type") \
+                    or blk.get("media_type") or "image/png"
+                return mime, base64.b64decode(data)
+            uri = data or blk.get("url") or ""
+    if not _is_image_data_uri(uri):
+        raise KeyError("该 block 不是内联图片")
+    header, payload = uri.split(",", 1)
+    return header[len("data:"):].split(";", 1)[0] or "application/octet-stream", \
+        base64.b64decode(payload)
 
 
 # ── 类型判定 ────────────────────────────────────────────────────────────────

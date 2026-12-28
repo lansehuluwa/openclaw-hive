@@ -178,6 +178,34 @@ class OncallTest(IssueTestBase):
         self.assertEqual([c.username for c in cur], ["now"])
 
 
+class FromInstanceTest(IssueTestBase):
+    def _insert_instance(self, inst_id="inst-1"):
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO task_instances (id, name, config_path, status, error_summary) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (inst_id, "测试实例", "/tmp/config.yaml", "failed", "boom"),
+            )
+
+    def test_from_instance_creates_issue(self):
+        from api.models.issue import IssueFromInstance
+
+        self._insert_instance("inst-1")
+        detail = r.from_instance(
+            IssueFromInstance(instance_id="inst-1", severity="P1", category="缺陷"), OPERATOR
+        )
+        self.assertEqual(detail["source"], "instance")
+        self.assertEqual(detail["instance_id"], "inst-1")
+        self.assertIn("boom", detail["description"])
+
+    def test_from_instance_missing_instance(self):
+        from api.models.issue import IssueFromInstance
+
+        with self.assertRaises(HTTPException) as ctx:
+            r.from_instance(IssueFromInstance(instance_id="nope"), OPERATOR)
+        self.assertEqual(ctx.exception.status_code, 404)
+
+
 class PermissionTest(unittest.TestCase):
     def test_viewer_cannot_assign_or_transition(self):
         from api.core.security import require_operator

@@ -138,9 +138,13 @@ function blockText(block) {
   if (typeof block === 'string') return block
   if (!isObj(block)) return block == null ? '' : String(block)
   if (typeof block.text === 'string') return block.text
-  // 图片类 block 的 url 可能是超长 data URI，正文里只给一句说明。
+  // 后端压缩后的图片占位标记（原图由 /gateway/image 按需取回渲染）。
+  const marker = gatewayImageMarker(block)
+  if (marker) return `[图片 ${marker.mime || 'image'}，${marker.bytes || marker.chars || 0} 字节]`
   if (block.type === 'image_url' || block.type === 'image') {
     const url = block.image_url?.url || block.image_url || block.source?.data || ''
+    if (isObj(url)) return '[图片]'
+    // 图片类 block 的 url 可能是超长 data URI，正文里只给一句说明。
     return String(url).startsWith('data:') ? '[image data]' : String(url)
   }
   if (block.type === 'tool_result') {
@@ -149,6 +153,16 @@ function blockText(block) {
   }
   const keys = Object.keys(block)
   return keys.length ? JSON.stringify(block, null, 2) : ''
+}
+
+/** 从压缩后的图片 block 里取定位标记（兼容 marker 在 url / data / 直接替代处）。 */
+export function gatewayImageMarker(block) {
+  if (!isObj(block)) return null
+  const cands = [block, block.image_url, block.image_url?.url, block.source?.data, block.data]
+  for (const c of cands) {
+    if (isObj(c) && isObj(c.__gateway_image__)) return c.__gateway_image__
+  }
+  return null
 }
 
 function contentToText(content) {
@@ -166,14 +180,19 @@ export function normalizeBlocks(content) {
   if (Array.isArray(content)) {
     return content.map(b => {
       if (typeof b === 'string') return { type: 'text', text: b }
+      const imgMarker = gatewayImageMarker(b)
       return {
-        type: String(b?.type || 'block'),
+        type: imgMarker ? 'image_url' : String(b?.type || 'block'),
         text: blockText(b),
         raw: b,
+        image: imgMarker,
       }
     })
   }
-  if (isObj(content)) return [{ type: String(content.type || 'block'), text: blockText(content), raw: content }]
+  if (isObj(content)) {
+    const m = gatewayImageMarker(content)
+    return [{ type: m ? 'image_url' : String(content.type || 'block'), text: blockText(content), raw: content, image: m }]
+  }
   return []
 }
 
@@ -330,9 +349,13 @@ export function buildGatewayModel(sources) {
   let truncatedFiles = 0
   for (const src of sources || []) {
     const rel = String(src?.rel || '')
-    const parsed = parseGatewayJsonl(src?.text)
+    // 新路径：后端 /gateway 返回已解析（且字段级压缩）的行，避免大文件被字符上限切半。
+    const parsed = Array.isArray(src?.rows)
+      ? { ok: src.rows.length > 0, rows: src.rows, total: src.rows.length, bad: 0,
+          truncated: !!src.truncatedFile }
+      : parseGatewayJsonl(src?.text)
     if (parsed.truncated) truncatedFiles += 1
-    bad += parsed.bad
+    bad += parsed.bad + (Number(src?.badLines) || 0)
     if (rel === GATEWAY_INDEX_REL) {
       for (const r of parsed.rows) indexRows.push({ ...r, __rel: rel })
     } else if (isGatewayDataEntry(rel)) {

@@ -20,7 +20,7 @@
     </div>
 
     <div class="glass-card" style="padding:0;overflow:hidden">
-      <el-table :data="filtered" v-loading="loading && !runs.length" stripe border style="width:100%" @row-dblclick="open">
+      <el-table :data="pagedList" v-loading="loading && !runs.length" stripe border style="width:100%" @row-dblclick="open">
         <el-table-column prop="id" label="#" width="70" align="center" />
         <el-table-column label="名称" min-width="180" show-overflow-tooltip>
           <template #default="{ row }"><span class="link" @click="open(row)">{{ row.name }}</span></template>
@@ -60,11 +60,15 @@
         </el-table-column>
       </el-table>
     </div>
+    <div class="pager-row">
+      <el-pagination v-model:current-page="page" :page-size="pageSize" :total="filtered.length"
+        layout="total, prev, pager, next" background small />
+    </div>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api'
@@ -77,6 +81,8 @@ const runs = ref([])
 const loading = ref(false)
 const keyword = ref('')
 const statusFilter = ref('')
+const page = ref(1)
+const pageSize = ref(20)
 let timer = null
 
 const filtered = computed(() => {
@@ -84,6 +90,15 @@ const filtered = computed(() => {
   return runs.value.filter(r =>
     (!statusFilter.value || r.status === statusFilter.value)
     && (!q || [r.name, r.template_name, r.created_by].some(x => (x || '').toLowerCase().includes(q))))
+})
+
+const pagedList = computed(() =>
+  filtered.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
+
+watch([keyword, statusFilter], () => { page.value = 1 })
+watch(() => filtered.value.length, (n) => {
+  const maxPage = Math.max(1, Math.ceil(n / pageSize.value))
+  if (page.value > maxPage) page.value = maxPage
 })
 
 async function load() {
@@ -117,6 +132,7 @@ onUnmounted(() => clearInterval(timer))
 </script>
 
 <style scoped>
+.pager-row { display: flex; justify-content: flex-end; margin-top: 12px; }
 .header-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .header-actions { display: flex; gap: 8px; }
 .filter-bar { display: flex; gap: 8px; margin-bottom: 12px; }

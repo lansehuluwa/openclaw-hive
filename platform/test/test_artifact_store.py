@@ -7,6 +7,8 @@ OUTPUT_CACHE/<batch>/<leaf>/，本模块只读磁盘。所以这里测的全是�
 
 运行：cd platform && python -m unittest discover -s test -v
 """
+import base64
+import json
 import os
 import sys
 import tempfile
@@ -185,5 +187,169 @@ class PdfCacheTest(unittest.TestCase):
         self.assertNotEqual(a, b)
 
 
+class GatewayCompactTest(unittest.TestCase):
+    """网关日志字段级压缩：长字符串保留头尾、内联图片换定位标记、可按坐标取回原图。"""
+
+    def test_compact_keeps_short_and_clips_long(self):
+        row = {"req": {"messages": [{"role": "user", "content": "x" * 5000}]}, "ok": True}
+        out, stats = store.compact_gateway_row(row, row_idx=3, text_limit=1000)
+        text = out["req"]["messages"][0]["content"]
+        self.assertTrue(text.startswith("x" * 1000))
+        self.assertIn("已省略", text)
+        self.assertTrue(text.endswith("x" * 200))
+        self.assertEqual(stats["compacted_fields"], 1)
+        self.assertEqual(stats["removed_chars"], 5000 - 1200)
+        self.assertTrue(out["ok"])
+
+    def test_compact_replaces_inline_image_with_marker(self):
+        uri = "data:image/png;base64," + "A" * 4000
+        row = {"req": {"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "hi"},
+            {"type": "image_url", "image_url": {"url": uri}},
+        ]}]}}
+        out, stats = store.compact_gateway_row(row, row_idx=2, text_limit=1000)
+        blk = out["req"]["messages"][0]["content"][1]
+        meta = blk["image_url"]["url"]["__gateway_image__"]
+        self.assertEqual((meta["row"], meta["msg"], meta["block"]), (2, 0, 1))
+        self.assertEqual(meta["mime"], "image/png")
+        self.assertEqual(meta["chars"], len(uri))
+        self.assertEqual(stats["images"], 1)
+        self.assertNotIn("AAAA", str(out))
+
+    def test_read_gateway_file_bad_line_counted(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            f.write('{"id":"a","req":{"messages":[]}}\n')
+            f.write("{broken\n")
+            f.write('{"id":"b","req":{"messages":[]}}\n')
+            path = f.name
+        try:
+            out = store.read_gateway_file(path, "logs_proxy/traj/data/x.jsonl")
+            self.assertEqual(len(out["rows"]), 2)
+            self.assertEqual(out["bad_lines"], 1)
+            self.assertEqual(out["total_lines"], 3)
+            self.assertIsNone(out["next_row"])
+        finally:
+            os.remove(path)
+
+    def test_read_gateway_file_row_paging(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            for i in range(5):
+                f.write(json.dumps({"id": str(i), "req": {"messages": [{"role": "user", "content": "y" * 500}]}}) + "\n")
+            path = f.name
+        try:
+            first = store.read_gateway_file(path, "x", row_offset=0, max_chars=1200)
+            self.assertEqual(len(first["rows"]), 2)
+            self.assertIsNotNone(first["next_row"])
+            second = store.read_gateway_file(path, "x", row_offset=2, max_chars=1200)
+            self.assertEqual(second["next_row"], 4)
+            third = store.read_gateway_file(path, "x", row_offset=4, max_chars=1200)
+            self.assertEqual(len(third["rows"]), 1)
+            self.assertIsNone(third["next_row"])
+        finally:
+            os.remove(path)
+
+    def test_gateway_image_bytes(self):
+        raw = b"\x89PNG\r\n\x1a\n" + b"0" * 30
+        uri = "data:image/png;base64," + base64.b64encode(raw).decode()
+        row = {"id": "a", "req": {"messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": uri}}]},
+        ]}}
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            f.write(json.dumps(row) + "\n")
+            path = f.name
+        try:
+            mime, body = store.gateway_image_bytes(path, 0, 0, 0)
+            self.assertEqual(mime, "image/png")
+            self.assertEqual(body, raw)
+            with self.assertRaises(KeyError):
+                store.gateway_image_bytes(path, 0, 0, 1)
+        finally:
+            os.remove(path)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class PanguFileTest(unittest.TestCase):
+    """PanguML converted*.jsonl：逐行解析 + 字段级压缩 + 按行分页 + 按坐标取原图。"""
+
+    def test_is_pangu_jsonl(self):
+        ok = ["logs/panguml/converted.jsonl", "logs/panguml/converted_fold_with_eval.jsonl",
+              "logs/panguml/rules/mine/converted_l1.jsonl", "converted_fold.jsonl"]
+        bad = ["logs/panguml/filter_stats.json", "logs/proxy/traj/data/2026.jsonl",
+               "logs/roller/trace_actf.json"]
+        for r in ok:
+            self.assertTrue(store.is_pangu_jsonl(r), r)
+        for r in bad:
+            self.assertFalse(store.is_pangu_jsonl(r), r)
+
+    def test_compact_pangu_row_images_and_long_text(self):
+        uri = "data:image/png;base64," + "A" * 4000
+        row = {
+            "meta_info": {"task_id": "t1", "session_id": "s1"},
+            "messages": [
+                {"role": "system", "content": "x" * 5000},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "hi"},
+                    {"type": "image_url", "image_url": {"url": uri}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64",
+                                                  "media_type": "image/jpeg", "data": "B" * 2000}},
+                ]},
+            ],
+        }
+        out, stats = store.compact_pangu_row(row, row_idx=3, text_limit=1000)
+        self.assertIn("已省略", out["messages"][0]["content"])
+        marker = out["messages"][1]["content"][1]["__pangu_image__"]
+        self.assertEqual((marker["row"], marker["msg"], marker["block"]), (3, 1, 1))
+        self.assertEqual(marker["mime"], "image/png")
+        self.assertEqual(stats["images"], 2)
+        self.assertNotIn("AAAA", str(out))
+        self.assertNotIn("BBBB", str(out))
+        src_marker = out["messages"][2]["content"][0]["__pangu_image__"]
+        self.assertEqual(src_marker["mime"], "image/jpeg")
+
+    def test_read_pangu_file_bad_line_and_paging(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            f.write(json.dumps({"meta_info": {"task_id": "t"}, "messages": []}) + "\n")
+            f.write("{broken\n")
+            for i in range(4):
+                f.write(json.dumps({"meta_info": {"task_id": "t", "i": i},
+                                    "messages": [{"role": "user", "content": "y" * 500}]}) + "\n")
+            path = f.name
+        try:
+            first = store.read_pangu_file(path, "logs/panguml/converted_fold.jsonl",
+                                          row_offset=0, max_chars=1200)
+            self.assertEqual(first["bad_lines"], 1)
+            self.assertGreaterEqual(first["total_lines"], 2)
+            self.assertIsNotNone(first["next_row"])
+            self.assertEqual(first["rows"][0]["meta_info"]["task_id"], "t")
+            rows = list(first["rows"])
+            nxt = first["next_row"]
+            while nxt is not None:
+                more = store.read_pangu_file(path, "x", row_offset=nxt, max_chars=1200)
+                rows.extend(more["rows"])
+                nxt = more["next_row"]
+            self.assertEqual(len(rows), 5)
+        finally:
+            os.remove(path)
+
+    def test_pangu_image_bytes(self):
+        raw = b"\x89PNG\r\n\x1a\n" + b"0" * 30
+        uri = "data:image/png;base64," + base64.b64encode(raw).decode()
+        row = {"meta_info": {}, "messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": uri}}]},
+        ]}
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            f.write(json.dumps(row) + "\n")
+            path = f.name
+        try:
+            mime, body = store.pangu_image_bytes(path, 0, 0, 0)
+            self.assertEqual(mime, "image/png")
+            self.assertEqual(body, raw)
+            with self.assertRaises(KeyError):
+                store.pangu_image_bytes(path, 0, 0, 1)
+        finally:
+            os.remove(path)

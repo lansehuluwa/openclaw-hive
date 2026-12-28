@@ -36,6 +36,7 @@
       </el-form>
 
       <el-table :data="items" v-loading="loading" stripe border style="width:100%" @row-click="(row) => $router.push(`/issues/${row.id}`)" row-class-name="clickable-row">
+        <el-table-column prop="id" label="ID" width="70" align="center" />
         <el-table-column prop="code" label="编号" width="170" />
         <el-table-column prop="title" label="标题" min-width="260" show-overflow-tooltip />
         <el-table-column label="级别" width="80" align="center">

@@ -35,17 +35,31 @@ sandbox:
       # 环境变量配置
       env:
         - name: PIP_INDEX_URL
-          value: "https://mirrors.huaweicloud.com/repository/pypi/simple"
+          value: https://mirrors.huaweicloud.com/repository/pypi/simple
         - name: PIP_TRUSTED_HOST
-          value: "mirrors.huaweicloud.com"
+          value: mirrors.huaweicloud.com
         - name: NODE_TLS_REJECT_UNAUTHORIZED
-          value: "0"
-        - name: SERPER_API_KEY
-          value: sk-key
+          value: '0'
+        # serper 环境变量配置，平台统一
         - name: SERPER_API_URL
-          value: https://yibuapi.com/serper/
-        - name: OPENCLAW_SDK_RETRY_MAX_WAIT_SECONDS
-          value: "off"
+          value: http://115.120.120.64:8082/tool/serper
+        - name: SERPER_BASE
+          value: http://115.120.120.64:8082/tool/serper
+        - name: SERPER_API_KEY
+          value: sk-xx
+        - name: MCP_PLAYWRIGHT
+          value: 'off'
+        # image-reading 相关环境变量，V3禁用该工具
+        - name: IMAGE_READING
+          value: 'off'
+        - name: IMAGE_READING_PATH
+          value: /home/ma-user/claude_code_image_reading_tool/mcp-image-reading/server.js
+        - name: VL_API_URL
+          value: http://example.com/v1
+        - name: VL_API_KEY
+          value: sk-xxxxxxx
+        - name: VL_MODEL_ID
+          value: model-id
       # 资源请求与限制
       resources:
         cpu_request: "2"          # CPU 请求量（核数）

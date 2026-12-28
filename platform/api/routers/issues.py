@@ -15,6 +15,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..services.issue_store import get_issue_connection as get_connection, ensure_issue_db
+from ..core.database import get_connection as get_main_connection
 from ..core.security import get_current_user, require_admin, require_operator
 from ..models.issue import (
     CATEGORIES,
@@ -219,13 +220,14 @@ def _to_list_item(row) -> dict:
 def from_instance(req: IssueFromInstance, user: dict = Depends(require_operator)):
     _validate_severity(req.severity)
     _validate_category(req.category)
-    with get_connection() as conn:
-        inst = conn.execute(
+    with get_main_connection() as main_conn:
+        inst = main_conn.execute(
             "SELECT * FROM task_instances WHERE id = ?", (req.instance_id,)
         ).fetchone()
         if not inst:
             raise HTTPException(status_code=404, detail="实例不存在")
         inst = dict(inst)
+    with get_connection() as conn:
         title = req.title.strip() or f"实例 {inst['id']} 异常: {inst.get('name') or inst['id']}"
         err = (inst.get("error_summary") or "").strip()
         desc = req.description.strip()

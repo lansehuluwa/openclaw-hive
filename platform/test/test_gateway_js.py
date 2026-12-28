@@ -47,7 +47,7 @@ SCRIPT = """
 import { readFileSync } from 'fs'
 import {
   buildGatewayModel, normalizeMessages, extractResponse, maskSecrets,
-  fileLabelOf, isGatewayEntry, fmtGap,
+  fileLabelOf, isGatewayEntry, fmtGap, normalizeBlocks,
 } from %s
 import { groupOfEntry, previewKindOfEntry } from %s
 
@@ -97,6 +97,27 @@ process.stdout.write(JSON.stringify({
     previewKindOfEntry('workspace/a.json', 'a.json'),
   ],
   gapFmt: fmtGap(60828),
+  structured: (() => {
+    // 后端 /gateway 返回的结构化行 + 压缩后的图片标记
+    const rows = [
+      { id: 's1', ts: '20261227092337308', req: { model: 'm', messages: [
+        { role: 'user', content: [
+          { type: 'text', text: 'look' },
+          { type: 'image_url', image_url: { __gateway_image__: { chars: 9000, bytes: 6000, mime: 'image/png', row: 0, msg: 0, block: 1 } } },
+        ] },
+      ] } },
+    ]
+    const m = buildGatewayModel([{ rel: 'logs_proxy/traj/data/2026122709.jsonl', rows }])
+    const msgs = normalizeMessages(m.requests[0].data.req)
+    return {
+      total: m.stats.total,
+      hasData: m.stats.hasData,
+      bad: m.stats.bad,
+      blocks: msgs[0].blocks.map(b => ({
+        type: b.type, text: b.text, image: b.image,
+      })),
+    }
+  })(),
 }))
 """ % (json.dumps(GATEWAY_JS), json.dumps(ARTIFACTS_JS))
 
@@ -259,6 +280,16 @@ class GatewayJsTest(unittest.TestCase):
                          {"data": "gateway", "log": "gateway", "normalLog": "text"})
         self.assertEqual(out["kinds"], ["gateway", "text", "json"])
         self.assertEqual(out["gapFmt"], "1m 01s")
+
+        # 后端结构化行（新 /gateway 路径）：图片标记识别、类型归一
+        st = out["structured"]
+        self.assertEqual(st["total"], 1)
+        self.assertTrue(st["hasData"])
+        self.assertEqual(st["bad"], 0)
+        self.assertEqual(st["blocks"][1]["type"], "image_url")
+        self.assertEqual(st["blocks"][1]["image"]["row"], 0)
+        self.assertEqual(st["blocks"][1]["image"]["block"], 1)
+        self.assertIn("image/png", st["blocks"][1]["text"])
 
 
 if __name__ == "__main__":

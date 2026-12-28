@@ -43,5 +43,7 @@
   "R05.1": {"type": "gate", "name": "TTL(max_ttl)"},
   "R05.2": {"type": "gate", "name": "TTL(lease_ttl)"},
   "R06.1": {"type": "gate", "name": "Windows沙箱(资源)"},
-  "R06.2": {"type": "gate", "name": "Windows沙箱(env变量)"}
+  "R06.2": {"type": "gate", "name": "Windows沙箱(env变量)"},
+  "R07.1": {"type": "gate", "name": "流水线(配置)"},
+  "R07.2": {"type": "gate", "name": "流水线(代码包)"}
 }

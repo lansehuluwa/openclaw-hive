@@ -325,7 +325,21 @@ async def list_task_logs(
             mtimes[f] = os.path.getmtime(os.path.join(logs_dir, f))
         except OSError:
             pass
-    return {"files": files, "mtimes": mtimes}
+    # task-N.log ↔ 交付物 traj_name 的映射：从 nohup.log 的
+    # "Worker X starting task N: <config_name> ===== " 行取（config_name 去掉 .json
+    # 即 task_traj_records.traj_name）。缺 nohup.log 时返回空，前端只隐藏跳转按钮。
+    configs = {}
+    nohup = os.path.join(_get_output_dir(inst["config_path"]), "nohup.log")
+    try:
+        pat = re.compile(r"Worker \d+ starting task (\d+): (\S+)\.json")
+        with open(nohup, "r", errors="replace") as f:
+            for line in f:
+                m = pat.search(line)
+                if m and m.group(1) not in configs:
+                    configs[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return {"files": files, "mtimes": mtimes, "configs": configs}
 
 
 def _tail_bytes(log_file: str, tail: int, chunk_size: int = 65536, end: int = -1) -> tuple[str, int, int]:

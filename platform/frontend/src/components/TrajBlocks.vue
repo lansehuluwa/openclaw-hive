@@ -1,5 +1,5 @@
 <template>
-  <div class="traj-viewer" :class="{ 'is-scroll': scroll }">
+  <div ref="rootEl" class="traj-viewer" :class="{ 'is-scroll': scroll }">
     <div v-if="header || truncatedNote || anyMarkdown" class="traj-head">
       <span v-if="header">{{ header }}</span>
       <span v-if="truncatedNote" class="traj-trunc">{{ truncatedNote }}</span>
@@ -10,19 +10,23 @@
       </button>
     </div>
     <div v-for="(b, i) in visibleBlocks" :key="i" class="traj-block"
-      :class="`traj-${b.role || 'meta'}`">
+      :class="[`traj-${b.role || 'meta'}`, { 'is-match': hitSet && hitSet.has(i) }]"
+      :data-step="b.step ?? ''" :data-index="i">
       <div class="traj-block-head">
+        <span v-if="b.step != null" class="traj-step">{{ b.step }}</span>
         <span class="traj-role">{{ roleLabel(b) }}</span>
         <span v-if="b.part_type === 'thinking'" class="traj-type">thinking</span>
         <span v-if="b.tool_name" class="traj-tool">{{ b.tool_name }}</span>
         <span v-if="b.part_type === 'toolCall'" class="traj-type">toolCall</span>
         <span v-if="b.isError || b.exitCode" class="traj-err">exit {{ b.exitCode ?? '?' }}</span>
+        <span v-for="(badge, j) in b.badges || []" :key="j" class="traj-badge"
+          :class="badge.cls">{{ badge.text }}</span>
         <el-icon v-if="i < visibleBlocks.length - 1" class="traj-fold" :size="14"
           @click="toggleBlock(i)">
           <ArrowDown v-if="!collapsed[i]" /><ArrowRight v-else />
         </el-icon>
       </div>
-      <div v-if="!collapsed[i] && (b.content || b.args)" class="traj-body">
+      <div v-if="!collapsed[i] && (b.content || b.args || b.children?.length)" class="traj-body">
         <!-- 正文：text/thinking 是给人读的自然语言，常带 markdown
              （实测真实轨迹 137 块里 29 块含列表/行内代码/加粗），渲染后可读性差别很大。
              其余一律 <pre>：toolResult 正文是 ls 输出 / JSON，toolCall 的 args 是
@@ -32,6 +36,17 @@
           class="traj-md" :content="b.content" />
         <pre v-else-if="b.content" class="traj-content">{{ asText(b.content) }}</pre>
         <pre v-if="b.args" class="traj-args">{{ asText(b.args) }}</pre>
+        <img v-if="b.part_type === 'image' && (imgSrc(b) || b.content)" class="traj-img"
+          :src="imgSrc(b) || b.content" alt="内嵌图片" loading="lazy" />
+        <!-- 按调用 ID 归并的工具结果（pangu 会话视图会挂到对应调用下面） -->
+        <div v-for="(c, j) in b.children || []" :key="j" class="traj-child"
+          :class="{ 'is-err': c.isError }">
+          <div class="traj-child-head">
+            <span>{{ c.isError ? '工具错误' : '工具结果' }}</span>
+            <span v-if="c.id" class="traj-child-id">{{ c.id }}</span>
+          </div>
+          <pre class="traj-content">{{ asText(c.content) }}</pre>
+        </div>
       </div>
     </div>
 
@@ -51,7 +66,7 @@
 //   2. 沙箱交付物分组视图（ArtifactWorkspace.vue）—— 块由 utils/trajectory.js 解析
 // 两侧的块结构一致（{role, part_type, content, tool_name, args, isError, exitCode}），
 // 所以这里不关心来源。
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, nextTick } from 'vue'
 import { ArrowDown, ArrowRight } from '@element-plus/icons-vue'
 import MarkdownView from './MarkdownView.vue'
 import { isMarkdownBlock } from '../utils/trajectory.js'
@@ -68,8 +83,13 @@ const props = defineProps({
   // true = 自带 520px 内滚外框（详情弹窗原有观感）；
   // false = 交给外层容器滚（分组视图的预览面板已是滚动容器）。
   scroll: { type: Boolean, default: true },
+  // 可选：图片块的内容是定位标记时，由调用方按需换成 blob URL（网关/PanguML 压缩后）
+  resolveImage: { type: Function, default: null },
+  // 可选：搜索关键词。命中块会加 is-match 高亮，并由调用方用 scrollToHit 定位。
+  searchText: { type: String, default: '' },
 })
 
+const rootEl = ref(null)
 const collapsed = ref({})
 const limit = ref(props.pageSize)
 // true = 全部按源码（<pre>）显示，不渲染 markdown
@@ -85,8 +105,81 @@ watch(() => props.blocks, () => {
 const visibleBlocks = computed(() => props.blocks.slice(0, limit.value))
 const hasMore = computed(() => props.blocks.length > limit.value)
 
+// 搜索命中的块索引（与 blocks 同序，不是 visibleBlocks 的子集问题：用原索引）
+const hitSet = computed(() => {
+  const q = props.searchText.trim().toLowerCase()
+  if (!q) return null
+  const set = new Set()
+  props.blocks.forEach((b, i) => {
+    const hay = [b.content, b.args, b.tool_name, ...(b.children || []).map(c => c.content)]
+      .filter(v => v != null)
+      .map(v => (typeof v === 'string' ? v : JSON.stringify(v)))
+      .join('\n').toLowerCase()
+    if (hay.includes(q)) set.add(i)
+  })
+  return set
+})
+const hitCount = computed(() => (hitSet.value ? hitSet.value.size : 0))
+
+function scrollToHit() {
+  const first = hitSet.value ? [...hitSet.value].sort((a, b) => a - b)[0] : undefined
+  if (first == null) return false
+  if (first >= limit.value) limit.value = Math.min(props.blocks.length,
+    Math.ceil((first + 1) / props.pageSize) * props.pageSize)
+  // 命中块可能是折叠的：自动展开（保留其它块的折叠态）
+  if (collapsed.value[first]) {
+    collapsed.value = { ...collapsed.value, [first]: false }
+  }
+  return true
+}
+
+// 父组件（PanguTraceView 的「展开全部 / 收起全部 / 展开思考」按钮）通过 ref 调用。
+// viewer 里这几个按钮作用于整份轨迹；这里同样操作当前可见块。
+function setAllCollapsed(v) {
+  const next = {}
+  for (let i = 0; i < visibleBlocks.value.length; i += 1) next[i] = v
+  collapsed.value = next
+}
+function setThinkingCollapsed(v) {
+  const next = { ...collapsed.value }
+  visibleBlocks.value.forEach((b, i) => {
+    if (b.part_type === 'thinking' || (b.badges || []).some(x => x.cls === 'purple')) next[i] = v
+  })
+  collapsed.value = next
+}
+function expandAll() { setAllCollapsed(false) }
+function collapseAll() { setAllCollapsed(true) }
+function expandThinking() { setThinkingCollapsed(false) }
+function collapseThinking() { setThinkingCollapsed(true) }
+function expandAllBlocks() {
+  if (limit.value < props.blocks.length) limit.value = props.blocks.length
+}
+// 跳到指定步骤号（PanguTraceView 的「跳到新回复」/ 时间线点击用）
+function scrollToStep(step) {
+  if (step == null) return false
+  const idx = props.blocks.findIndex(b => b.step === step)
+  if (idx < 0) return false
+  if (idx >= limit.value) {
+    limit.value = Math.min(props.blocks.length, Math.ceil((idx + 1) / props.pageSize) * props.pageSize)
+  }
+  if (collapsed.value[idx]) collapsed.value = { ...collapsed.value, [idx]: false }
+  nextTick(() => {
+    const el = rootEl.value?.querySelector(`.traj-block[data-index="${idx}"]`)
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  })
+  return true
+}
+defineExpose({
+  expandAll, collapseAll, expandThinking, collapseThinking, expandAllBlocks,
+  hitCount, scrollToHit, scrollToStep,
+})
+
 // 开关只在本屏真有可渲染块时才显示，免得给一堆纯 JSON 的轨迹加个没用的按钮
 const anyMarkdown = computed(() => visibleBlocks.value.some(isMarkdownBlock))
+
+function imgSrc(b) {
+  return props.resolveImage ? props.resolveImage(b) : ''
+}
 
 function showMore() {
   limit.value = Math.min(props.blocks.length, limit.value + props.pageSize * 4)
@@ -144,6 +237,12 @@ function asText(v) {
   color: #6366f1; font-size: 11px;
 }
 .traj-err { color: #f56c6c; font-size: 11px; font-weight: 600; }
+.traj-step { min-width: 20px; text-align: center; font-size: 11px; font-weight: 700;
+  background: #e5f4ee; color: #075e46; border-radius: 5px; padding: 1px 5px; }
+.traj-badge { font-size: 10px; padding: 1px 6px; border-radius: 8px; background: #eef2f7; color: #55606d; }
+.traj-badge.ok { background: #e7f6ee; color: #0b795a; }
+.traj-badge.purple { background: #f1edff; color: #6848c5; }
+.traj-badge.blue { background: #e8f0fe; color: #1a56b0; }
 .traj-fold { margin-left: auto; cursor: pointer; color: #909399; }
 .traj-fold:hover { color: var(--text-primary); }
 .traj-body { padding: 2px 10px 8px; }
@@ -183,6 +282,8 @@ function asText(v) {
   color: #6366f1; font-size: 12px; padding: 0;
 }
 .traj-toggle:hover { text-decoration: underline; }
+.traj-block.is-match { box-shadow: inset 3px 0 0 #f0a020; }
+.traj-block.is-match .traj-block-head { background: #fff8e6; }
 .traj-assistant .traj-block-head { background: rgba(99, 102, 241, .10); }
 .traj-assistant .traj-role { color: #6366f1; }
 .traj-user .traj-block-head { background: rgba(16, 185, 129, .10); }
@@ -192,4 +293,11 @@ function asText(v) {
 .traj-meta .traj-block-head { background: rgba(230, 162, 60, .10); }
 .traj-meta .traj-role { color: #e6a23c; }
 .traj-more { display: flex; justify-content: center; padding: 8px 0 4px; }
+.traj-img { display: block; max-width: 100%; max-height: 420px; border-radius: 4px;
+  margin-top: 4px; border: 1px solid var(--border-color); }
+.traj-child { margin-top: 6px; padding: 4px 8px; border-left: 2px solid #d7dee8;
+  background: #fafbfc; border-radius: 0 4px 4px 0; }
+.traj-child.is-err { border-left-color: #f56c6c; background: #fff5f5; }
+.traj-child-head { display: flex; gap: 8px; font-size: 11px; color: #909399; margin-bottom: 2px; }
+.traj-child-id { font-family: Consolas, monospace; color: #b0b8c4; }
 </style>

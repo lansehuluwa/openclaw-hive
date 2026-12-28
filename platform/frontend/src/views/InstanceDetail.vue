@@ -404,6 +404,12 @@
                     :type="markerType(taskStatusOf(f))" disable-transitions>
                     {{ markerText(taskStatusOf(f)) }}
                   </el-tag>
+                  <el-tooltip v-if="taskTrajOf(f)" content="打开该任务的沙箱交付物"
+                    placement="right" :show-after="400">
+                    <el-icon class="logc-item-jump" @click.stop="openArtifactsForLog(f)">
+                      <FolderOpened />
+                    </el-icon>
+                  </el-tooltip>
                 </div>
                 <el-empty v-if="!visibleTaskLogFiles.length" description="无匹配任务" :image-size="40" />
               </el-scrollbar>
@@ -485,6 +491,12 @@
                 <div><span class="logc-k">开始</span><span class="logc-v">{{ eventSummary.started_at || '—' }}</span></div>
                 <div><span class="logc-k">结束</span><span class="logc-v">{{ eventSummary.ended_at || '—' }}</span></div>
                 <div><span class="logc-k">耗时</span><span class="logc-v">{{ fmtElapsed(eventSummary.total_elapsed) }}</span></div>
+              </div>
+              <div v-if="isTaskLog && taskTrajOf(logSource)" class="logc-card-actions">
+                <el-button size="small" type="primary" plain @click="openArtifactsForLog(logSource)">
+                  查看沙箱交付物
+                </el-button>
+                <span class="logc-hint">{{ taskTrajOf(logSource) }}</span>
               </div>
             </div>
 
@@ -2220,6 +2232,9 @@ const logLoading = ref(false)
 const logSource = ref('main.log')
 const taskLogFiles = ref([])
 const taskLogMtimes = ref({})   // { 'task-3.log': 1762... } 日志文件最后写入时间（秒）
+// { '3': 'v3-001eb8cd672-06945' } —— task 编号 → 交付物 traj_name。
+// 来自 /logs/{id}/task-log-list 的 configs（解析 nohup.log 的 starting task 行）。
+const taskConfigMap = ref({})
 const rawText = ref(null)
 const taskStatusMap = ref({})   // { task_idx: {status, category, code} }
 const categoryFilter = ref('')
@@ -2233,6 +2248,21 @@ function taskStatusOf(fname) {
   const m = /task-(\d+)\.log/.exec(fname)
   if (!m) return null
   return taskStatusMap.value[Number(m[1])] || null
+}
+
+// task-N.log / 'task-N' → 交付物 traj_name；映射不到（老实例无 nohup.log）返回空串
+function taskTrajOf(src) {
+  const m = /(\d+)/.exec(String(src || ''))
+  if (!m) return ''
+  return taskConfigMap.value[m[1]] || ''
+}
+
+// 从日志页一键跳到「沙箱交付物」并选中该任务
+function openArtifactsForLog(src) {
+  const traj = taskTrajOf(src)
+  if (!traj) return
+  artifactTask.value = traj
+  activeTab.value = 'artifacts'
 }
 
 // 彩色圆点：成功=绿 / S=红 / T=琥珀 / C=紫 / X=灰 / 未知=透明
@@ -2671,6 +2701,7 @@ async function loadTaskLogFiles() {
     const res = await api.get(`/logs/${id}/task-log-list`)
     taskLogFiles.value = res.files || []
     taskLogMtimes.value = res.mtimes || {}
+    taskConfigMap.value = res.configs || {}
   } catch { /* ignore */ }
 }
 
@@ -3643,6 +3674,14 @@ onUnmounted(() => {
 .logc-item:hover { background: var(--fill-color, #f4f4f5); }
 .logc-item.active { background: var(--el-color-primary-light-9, #ecf5ff); font-weight: 600; }
 .logc-item-fixed { border: 1px solid var(--border-color); }
+/* 左栏「跳到交付物」小图标：默认半透明，hover 该行才明显，避免列表噪声 */
+.logc-item-jump {
+  margin-left: auto; flex-shrink: 0; font-size: 14px; cursor: pointer;
+  color: var(--text-muted, #909399); opacity: 0; transition: opacity .12s;
+}
+.logc-item:hover .logc-item-jump { opacity: 1; }
+.logc-item-jump:hover { color: var(--el-color-primary); }
+.logc-card-actions { display: flex; align-items: center; gap: 8px; flex-basis: 100%; margin-top: 8px; }
 .logc-item-sm { padding: 4px 8px 4px 24px; font-size: 12px; }
 .logc-item-main { flex: 1; min-width: 0; }
 .logc-item-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

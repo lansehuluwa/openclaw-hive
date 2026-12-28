@@ -10,7 +10,7 @@
     </div>
 
     <div class="glass-card" style="padding:0;overflow:hidden">
-    <el-table :data="registrations" v-loading="loading" stripe style="width:100%" border>
+    <el-table :data="pagedRegistrations" v-loading="loading" stripe style="width:100%" border>
       <el-table-column prop="seq" label="序号" width="70" resizable />
       <el-table-column prop="created_at" label="创建时间" width="160" resizable />
       <el-table-column prop="task_name" label="任务名称" min-width="160" show-overflow-tooltip resizable />
@@ -85,6 +85,16 @@
         </template>
       </el-table-column>
     </el-table>
+    </div>
+
+    <div class="pager-row">
+      <el-pagination
+        v-model:current-page="page"
+        :page-size="pageSize"
+        :total="registrations.length"
+        layout="total, prev, pager, next"
+        background small
+      />
     </div>
 
     <!-- 详情弹窗 -->
@@ -294,7 +304,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, ArrowDown, Loading, Folder, Document, Top, FolderOpened } from '@element-plus/icons-vue'
@@ -305,6 +315,14 @@ const router = useRouter()
 const authStore = useAuthStore()
 const registrations = ref([])
 const loading = ref(false)
+const page = ref(1)
+const pageSize = ref(20)
+const pagedRegistrations = computed(() =>
+  registrations.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
+watch(() => registrations.value.length, (n) => {
+  const maxPage = Math.max(1, Math.ceil(n / pageSize.value))
+  if (page.value > maxPage) page.value = maxPage
+})
 
 const detailVisible = ref(false)
 const currentReg = ref(null)
@@ -683,6 +701,7 @@ onBeforeUnmount(() => { if (pollTimer) clearInterval(pollTimer) })
 </script>
 
 <style scoped>
+.pager-row { display: flex; justify-content: flex-end; margin-top: 12px; }
 .header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
 h2 { color: var(--text-primary); font-size: 24px; font-weight: 700; }
 .count-cell { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary, #909399); }

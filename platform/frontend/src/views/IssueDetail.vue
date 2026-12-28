@@ -3,6 +3,7 @@
     <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
       <el-button size="small" @click="$router.push('/issues')">← 返回列表</el-button>
       <h2 style="margin:0">{{ issue.code }}</h2>
+      <span class="muted">ID: {{ issue.id }}</span>
       <el-tag :type="severityType(issue.severity)" effect="dark">{{ issue.severity }}</el-tag>
       <el-tag :type="statusType(issue.status)" effect="plain">{{ meta.status_labels[issue.status] || issue.status }}</el-tag>
       <el-tag v-if="issue.retro_completed_at" type="success" effect="plain" size="small">已复盘</el-tag>
