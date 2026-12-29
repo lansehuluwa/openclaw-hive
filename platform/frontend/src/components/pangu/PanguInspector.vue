@@ -104,22 +104,19 @@
 
       <!-- 分段差异：相邻 SFT 段的切分点与内容变化 -->
       <template v-else-if="tab === 'diff'">
-        <div v-if="extraLoading" class="pg-ins-empty">正在加载分段…</div>
+        <select v-if="segOptions.length" v-model.number="diffIndex" class="pg-ins-select">
+          <option v-for="o in segOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
+        <div v-if="!diff" class="pg-ins-empty">正在加载分段…</div>
         <template v-else>
-          <div v-if="!diff.ok" class="pg-ins-empty">{{ diff.note }}</div>
-          <template v-else>
-            <select v-if="segOptions.length > 1" v-model.number="diffIndex" class="pg-ins-select">
-              <option v-for="o in segOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
-            </select>
-            <p class="pg-ins-sub">{{ diff.summary }}</p>
-            <p v-if="diff.note" class="pg-ins-sub">{{ diff.note }}</p>
-            <pre v-if="diff.boundaryEventId" class="pg-ins-pre">{{ diff.boundaryEventId }}</pre>
-            <template v-for="d in diff.diffs" :key="d.label">
-              <h4 class="pg-ins-h">{{ d.label }}</h4>
-              <p class="pg-ins-sub">R{{ diffIndex }} · {{ d.before === null ? '此位置无记录' : d.beforeText.length + ' 字符' }}</p>
-              <pre class="pg-ins-delta before">{{ d.beforeText }}</pre>
-              <p class="pg-ins-sub">R{{ diffIndex + 1 }} · {{ d.after === null ? '此位置无记录' : d.afterText.length + ' 字符' }}</p>
-              <pre class="pg-ins-delta after">{{ d.afterText }}</pre>
+          <p v-if="diff.diffs" class="pg-ins-sub">R{{ diffIndex }} 共 {{ diff.previous }} 条消息，R{{ diffIndex + 1 }} 带入 {{ diff.history }} 条历史，新增 {{ diff.replies }} 条助手回复。</p>
+          <p v-if="diff.note" class="pg-ins-sub">{{ diff.note }}</p>
+          <pre v-if="parts[diffIndex]?.boundary_event_id" class="pg-ins-pre">{{ parts[diffIndex].boundary_event_id }}</pre>
+          <template v-for="(d, i) in diff.diffs" :key="i">
+            <h4 class="pg-ins-h">{{ d.label }}</h4>
+            <template v-for="(side, j) in d.sides" :key="j">
+              <p class="pg-ins-sub">R{{ diffIndex + j }} · {{ side.length }} 字符 · 第 {{ side.offset + 1 }} 字符处</p>
+              <pre class="pg-ins-delta" :class="j ? 'after' : 'before'">{{ side.prefix }}<mark>{{ side.change || '∅' }}</mark>{{ side.suffix }}</pre>
             </template>
           </template>
         </template>
@@ -159,13 +156,16 @@
 // 移植自 viewer.html 的 inspector（一期只做 overview / system / tools / json；
 // diff / agents / checks 三个分析 tab 需要 sft_segments 与 trace 的按需加载，放二期）。
 import { ref, computed, watch } from 'vue'
+import api from '../../api'
 import { formatJson, highlightJson } from '../../utils/artifacts'
 import {
-  PG_LABELS, checkSession, parseJsonl, pgReview, segmentDiffs, segmentReason, subagentDelegations,
+  PG_LABELS, checkSession, parseJsonl, pgReview, segmentReason, subagentDelegations,
 } from '../../utils/panguml'
 
 const props = defineProps({
   session: { type: Object, default: null },
+  instanceId: String,
+  task: String,
   // 当前窗口的原文（PanguML）或 ACTF/事件原文（Roller）
   rawText: { type: String, default: '' },
   window: { type: Object, default: null },
@@ -341,11 +341,9 @@ const jsonState = computed(() => (props.rawText ? formatJson(props.rawText) : nu
 const jsonHtml = computed(() => (jsonState.value ? highlightJson(jsonState.value.text) : ''))
 
 // ── 分析 tab 的按需加载 ────────────────────────────────────────────────────
-// 分段差异要 sft_segments/*.json（按 info.json 的 trajectory.sft_segments 定位），
-// 子助手树/完整性检查要 trace_actf.json + trace.jsonl。全部走 loadFile，按需取。
+// 子助手树/完整性检查按需读 trace_actf.json + trace.jsonl。
 const extra = ref({})          // path → text
-const extraErrors = ref({})    // path → 读取失败原因
-const extraLoading = ref(false)
+const diff = ref(null)
 const diffIndex = ref(1)
 
 // Roller 会话的 segments 已由 parseRollerSession 拼好完整路径（infoDir + path）；
@@ -369,14 +367,8 @@ async function loadOnce (path) {
   try {
     const res = await props.loadFile(path)
     extra.value = { ...extra.value, [path]: res?.text || '' }
-    if (extraErrors.value[path]) {
-      const { [path]: _, ...rest } = extraErrors.value
-      extraErrors.value = rest
-    }
     return extra.value[path]
-  } catch (e) {
-    const detail = e?.response?.data?.detail || e?.message || '读取失败'
-    extraErrors.value = { ...extraErrors.value, [path]: detail }
+  } catch {
     return null
   }
 }
@@ -386,38 +378,34 @@ const segOptions = computed(() => parts.value.map((s, i) => ({
   label: `R${i} → R${i + 1} · ${segmentReason(s)}`,
 })).slice(1))
 
-const diff = computed(() => {
-  if (tab.value && tab.value !== 'diff') return { ok: false, note: '' }
-  const list = parts.value
+// 直接比较原始分段，避免复用预览缓存中已截断的正文。
+watch([tab, parts, diffIndex], async ([name, list, i], _, onCleanup) => {
+  if (name !== 'diff') return
   if (list.length < 2) {
-    return { ok: false, note: '此会话没有分段 SFT（或只有一段），无法对比相邻分段。' }
+    diff.value = { note: '此会话没有可对比的相邻分段。' }
+    return
   }
-  const i = Math.min(Math.max(1, diffIndex.value), list.length - 1)
-  const aPath = segPath(list[i - 1])
-  const bPath = segPath(list[i])
-  const aText = extra.value[aPath]
-  const bText = extra.value[bPath]
-  if (aText == null || bText == null) {
-    const err = extraErrors.value[aPath] || extraErrors.value[bPath]
-    if (err) return { ok: false, note: `分段读取失败：${err}` }
-    return { ok: false, note: '正在加载相邻分段…' }
+  if (!list[i]) {
+    diffIndex.value = 1
+    return
   }
-  let a, b
-  try { a = JSON.parse(aText); b = JSON.parse(bText) } catch {
-    return { ok: false, note: '分段文件无法解析。' }
+  let stale = false
+  onCleanup(() => { stale = true })
+  diff.value = null
+  try {
+    const data = await api.get(`/artifacts/${props.instanceId}/pangu/diff`, {
+      params: {
+        task: props.task, before: list[i - 1].path, after: list[i].path,
+        native: list[i].boundary_source === 'native_boundary',
+        jiuwen: rollerSession.value.harness === 'jiuwenswarm-dev',
+      },
+      silent: true,
+    })
+    if (!stale) diff.value = data
+  } catch (e) {
+    if (!stale) diff.value = { note: e.response?.data?.detail || e.message || '分段读取失败' }
   }
-  const meta = list[i]
-  return segmentDiffs({ ...meta, index: i + 1 }, a, b)
 })
-
-function segPath (meta) {
-  const p = meta?.path || ''
-  if (!p) return ''
-  if (p.startsWith('/')) return p
-  // parseRollerSession 已把 infoDir 拼进 path；未拼时才补上
-  const dir = rollerSession.value?.infoDir || rollerSession.value?.root || ''
-  return (dir && !p.startsWith(dir)) ? dir + p : p
-}
 
 const actfSteps = computed(() => {
   const text = extra.value[actfPath.value]
@@ -449,36 +437,12 @@ const checks = computed(() => {
   })
 })
 
-// 切到分析 tab 时按需读：diff 读两段，agents/checks 读 ACTF + trace.jsonl
-watch([tab, () => props.session], async ([tab, session]) => {
-  if (!session) return
+watch([tab, () => props.session], async ([name, session]) => {
   extra.value = {}
-  if (!['diff', 'agents', 'checks'].includes(tab)) return
-  extraLoading.value = true
-  extraErrors.value = {}
-  try {
-    const paths = []
-    if (tab === 'diff') {
-      const list = parts.value
-      if (list.length >= 2) {
-        const i = Math.min(Math.max(1, diffIndex.value), list.length - 1)
-        paths.push(segPath(list[i - 1]), segPath(list[i]))
-      }
-    } else {
-      if (actfPath.value) paths.push(actfPath.value)
-      if (tracePath.value) paths.push(tracePath.value)
-    }
-    await Promise.all(paths.map(loadOnce))
-  } finally { extraLoading.value = false }
+  if (session && ['agents', 'checks'].includes(name)) {
+    await Promise.all([actfPath.value, tracePath.value].map(loadOnce))
+  }
 }, { immediate: true })
-
-watch(diffIndex, async (i) => {
-  if (tab.value !== 'diff') return
-  const list = parts.value
-  if (list.length < 2) return
-  const k = Math.min(Math.max(1, i), list.length - 1)
-  await Promise.all([loadOnce(segPath(list[k - 1])), loadOnce(segPath(list[k]))])
-})
 </script>
 
 <style scoped>
@@ -512,6 +476,8 @@ watch(diffIndex, async (i) => {
   overflow-wrap: anywhere; padding: 6px 8px; border-radius: 6px; max-height: 240px; overflow: auto; }
 .pg-ins-delta.before { background: #fdecea; color: #7a2f29; }
 .pg-ins-delta.after { background: #e7f6ee; color: #0b4f3a; }
+.pg-ins-delta mark { color: inherit; background: #ffbdb8; font-weight: 600; }
+.pg-ins-delta.after mark { background: #98e5b8; }
 .pg-ins-branch { border-left: 2px solid #d7dee8; padding: 4px 0 6px 8px; margin-bottom: 8px; }
 .pg-ins-pill { font-size: 11px; padding: 1px 7px; border-radius: 9px; background: #eef2f7; color: #55606d; }
 .pg-ins-pill.ok { background: #e7f6ee; color: #0b795a; }

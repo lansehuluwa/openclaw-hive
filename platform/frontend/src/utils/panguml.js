@@ -634,6 +634,8 @@ export function parseJsonl (text) {
 
 export function segmentReason (s) {
   const change = s?.window_break || {}
+  if (change.role === 'system' && change.difference === 'text') return '系统提示词变化'
+  if (change.role === 'user' && change.next_message_index > change.message_index) return '系统提醒变化'
   return s?.boundary_source === 'initial' ? '会话起点'
     : s?.boundary_source === 'native_boundary' ? '原生压缩'
       : change.reason === 'assistant_beyond_prefix' ? '历史中增加助手回复'

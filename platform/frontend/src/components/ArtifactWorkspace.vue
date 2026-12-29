@@ -263,6 +263,7 @@
             @timeline-change="onSessionTimeline" />
           <PanguInspector v-if="inspectorOpen" ref="inspectorRef" class="aw-session-side"
             :session="selectedSession" :window="activeSessionWindow"
+            :instance-id="props.instanceId" :task="task"
             :raw-text="currentSessionRaw" :loading="sessionLoading"
             :load-file="loadSessionFile" :active-file-path="activeSessionPath"
             @close="inspectorOpen = false" @open-file="onInspectorOpenFile" />

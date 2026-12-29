@@ -25,6 +25,8 @@ import subprocess
 import tempfile
 import threading
 import time
+from difflib import SequenceMatcher
+from itertools import accumulate, zip_longest
 from typing import Optional
 
 from ..core.config import settings
@@ -588,7 +590,7 @@ def is_pangu_json(rel: str) -> bool:
 
 
 def read_pangu_json(path: str, rel: str,
-                    text_limit: int = PANGU_TEXT_LIMIT) -> dict:
+                    text_limit: Optional[int] = PANGU_TEXT_LIMIT) -> dict:
     """读一个分段 SFT JSON，做与窗口行相同的字段级瘦身（图片换定位标记）。"""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
@@ -596,9 +598,107 @@ def read_pangu_json(path: str, rel: str,
     row = json.loads(raw.decode("utf-8", "replace").lstrip("\ufeff"))
     if not isinstance(row, dict):
         raise ValueError("不是 JSON 对象")
-    row, stats = compact_pangu_row(row, 0, text_limit)
+    row, stats = compact_pangu_row(row, 0, size if text_limit is None else text_limit)
     return {"rel": rel, "size": size, "row": row, "truncated_file": False,
             "stats": stats}
+
+
+def read_pangu_diff(before: str, after: str, native=False, jiuwen=False) -> dict:
+    """只替换内联图片，按原文比较后再截取变化附近的上下文。"""
+    a, b = (read_pangu_json(p, "", None)["row"] for p in (before, after))
+    for row in (a, b):
+        start, messages = row.get("target_start_index"), row.get("messages")
+        if not (isinstance(start, int) and isinstance(messages, list) and 0 <= start < len(messages)
+                and messages[start].get("role") == "assistant"):
+            raise ValueError("分段训练起点无效，无法定位历史")
+    old, history = a["messages"], b["messages"][:b["target_start_index"]]
+    diffs = []
+    result = {"previous": len(old), "history": len(history), "diffs": diffs,
+              "replies": sum(m["role"] == "assistant" for m in b["messages"][len(history):])}
+    if native:
+        ids, kept = ({m["tool_call_id"] for m in seq if m.get("tool_call_id")} for seq in (old, history))
+        result["note"] = f"框架记录了压缩事件，上一段 {len(ids)} 个工具结果中有 {len(ids & kept)} 个调用 ID 再次出现。"
+        return result
+
+    # 旧产物的 window_break 可能只记录了提醒移位。先对齐，再检查整个历史前缀。
+    pos = a["target_start_index"] - 1
+    if (jiuwen and 0 <= pos < len(history) - 1 and history[pos]["role"] == "assistant" and all(
+            m["role"] == "user" and isinstance(m.get("content"), str)
+            and m["content"].startswith("<system-reminder>") and m["content"].rstrip().endswith("</system-reminder>")
+            for m in (old[pos], history[-1]))):
+        history.insert(pos, history.pop())
+
+    def add(label, left, right):
+        if left == right:
+            return
+        x, y = ("" if v is None else v if isinstance(v, str)
+                else json.dumps(v, ensure_ascii=False, indent=2, sort_keys=True) for v in (left, right))
+        lines = [s.splitlines(keepends=True) for s in (x, y)]
+        a_pos, b_pos = (list(accumulate(map(len, group), initial=0)) for group in lines)
+        for op, i, j, k, l in SequenceMatcher(None, *lines).get_opcodes():
+            if op == "equal":
+                continue
+            if len(diffs) >= 100:
+                result["note"] = "仅展示前 100 处差异。"
+                return
+            i, j, k, l = a_pos[i], a_pos[j], b_pos[k], b_pos[l]
+            while i < j and k < l and x[i] == y[k]:
+                i, k = i + 1, k + 1
+            while i < j and k < l and x[j-1] == y[l-1]:
+                j, l = j - 1, l - 1
+            sides = []
+            for s, start, end in ((x, i, j), (y, k, l)):
+                changed = s[start:end]
+                sides.append({"length": len(s), "offset": start,
+                              "prefix": ("…" if start > 80 else "") + s[max(0, start-80):start],
+                              "change": changed if len(changed) <= 600 else changed[:300] + " … " + changed[-300:],
+                              "suffix": s[end:end+80] + ("…" if end+80 < len(s) else "")})
+            diffs.append({"label": label, "sides": sides})
+
+    add("工具定义", a.get("tools"), b.get("tools"))
+    results = {m["tool_call_id"]: m for m in history if m.get("tool_call_id")}
+    for i, m in enumerate(old):
+        n = history[i] if i < len(history) else {}
+        if m.get("tool_call_id"):
+            n = results.get(m["tool_call_id"], {})
+        if m == n and not m.get("tool_calls"):
+            continue
+        title = f"历史第 {i+1} 条 · "
+        if m["role"] != n.get("role"):
+            add(title + "消息", m, n or None)
+            continue
+        role = m["role"]
+        x, y = m.get("content"), n.get("content")
+        field = {"system": "系统提示词", "tool": "工具结果"}.get(role, "正文")
+        if isinstance(x, list) or isinstance(y, list):
+            x, y = ("\n".join(f'[图片 {p["__pangu_image__"]["sha"]}]' if "__pangu_image__" in p
+                              else p.get("text", str(p)) for p in v) if isinstance(v, list) else v for v in (x, y))
+            omitted = "[image omitted: request budget]"
+            field = "图片因请求预算被省略" if y.count(omitted) > x.count(omitted) else "图片与正文"
+        elif jiuwen and i == pos and role == "user" and x.startswith("<system-reminder>"):
+            field = "系统提醒"
+        add(title + field, x, y)
+        add(title + "思考内容", m.get("reasoning_content"), n.get("reasoning_content"))
+        for num, (u, v) in enumerate(zip_longest(m.get("tool_calls", []), n.get("tool_calls", [])), 1):
+            f, g = ((c or {}).get("function") for c in (u, v))
+            if not f or not g or f["name"] != g["name"] or f.get("namespace") != g.get("namespace"):
+                add(title + "工具调用", u, v)
+                continue
+            if isinstance(f["arguments"], str) and f["arguments"] == g["arguments"]:
+                continue
+            args, replay = (json.loads(t["arguments"]) if isinstance(t["arguments"], str)
+                            else t["arguments"] for t in (f, g))
+            for key in sorted(args.keys() | replay.keys()):
+                # 保留 JSON 类型，缺失字段与 null、空字符串分开显示。
+                left, right = (json.dumps(t[key], ensure_ascii=False, sort_keys=True) if key in t else "字段缺失"
+                               for t in (args, replay))
+                add(f'{title}{f["name"]} #{num} · {key}', left, right)
+    for m in history[len(old):]:
+        if m["role"] == "assistant":
+            add("新增历史回复", None, m)
+    if not diffs:
+        result["note"] = "对齐历史后，未发现正文、思考、工具或图片变化。"
+    return result
 
 
 def pangu_image_bytes(path: str, row_idx: int, msg_idx: int,

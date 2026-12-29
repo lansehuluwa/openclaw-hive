@@ -439,6 +439,21 @@ async def get_pangu_file(
     return out
 
 
+@router.get("/{instance_id}/pangu/diff")
+async def get_pangu_diff(
+    instance_id: str, task: str, before: str, after: str,
+    native: bool = False, jiuwen: bool = False, user: dict = Depends(get_current_user),
+):
+    _, _, task_dir = await _resolve(instance_id, task)
+    try:
+        if not (store.is_pangu_json(before) and store.is_pangu_json(after)):
+            raise ValueError("只能对比 SFT 分段文件")
+        return await async_execute(store.read_pangu_diff, _file_path(task_dir, before),
+                                   _file_path(task_dir, after), native, jiuwen)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @router.get("/{instance_id}/pangu/image")
 async def get_pangu_image(
     instance_id: str,
