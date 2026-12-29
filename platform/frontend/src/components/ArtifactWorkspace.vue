@@ -168,14 +168,64 @@
           </div>
         </template>
 
+        <!-- 本地网关视图：logs_proxy 请求总览/时段请求/日志/用量汇总，与「会话」并列 -->
+        <template v-else-if="viewMode === 'gateway' && gatewayEntries.length">
+          <div v-for="f in gatewayEntries" :key="f.rel" class="aw-file"
+            :class="{ active: selected && selected.rel === f.rel, empty: f.size === 0 }"
+            @click="onNodeClick(f)">
+            <span class="aw-file-icon gateway">GW</span>
+            <span class="aw-file-body">
+              <span class="aw-file-name">{{ gwLabelOf(f.rel) }}</span>
+              <span class="aw-file-meta">{{ f.rel }} · {{ fmtSize(f.size) }}</span>
+            </span>
+            <span v-if="f.size === 0" class="aw-empty-tag" title="0 字节文件">空</span>
+          </div>
+        </template>
+
         <div v-else-if="!loadingTree && task && (viewMode === 'panguml' || viewMode === 'sessions')"
           class="aw-notice-sm">
           {{ sessionLoading ? '正在解析会话…' : sessionError || (viewMode === 'panguml'
             ? '该任务没有 PanguML 训练窗口文件（logs/panguml）' : '该任务没有 Roller / 旧格式会话目录') }}
         </div>
 
+        <div v-else-if="!loadingTree && task && viewMode === 'gateway'" class="aw-notice-sm">
+          {{ keyword ? '没有匹配的文件' : '该任务没有本地网关（logs_proxy）交付物' }}
+        </div>
+
         <div v-else-if="!loadingTree && task" class="aw-notice-sm">
           {{ keyword ? '没有匹配的文件' : '该任务没有文件' }}
+        </div>
+      </div>
+
+      <!-- 分段 / 窗口导航：原先在轨迹区工具条里的 R/P 对照条移到左侧栏，
+           选中会话后按 R 段、P 窗分别平铺，点击切换。 -->
+      <div v-if="!filesCollapsed && sessionTimeline && sessionTimeline.items.length"
+        class="aw-seg-panel">
+        <div class="aw-seg-head">
+          <span :title="sessionTimeline.headline">{{ sessionTimeline.headline }}</span>
+          <button v-if="sessionTimeline.canDiff" class="aw-seg-link"
+            @click="onTraceOpenTab('diff')">分段差异 ↗</button>
+        </div>
+        <div v-if="segLayout.full.length" class="aw-seg-full">
+          <button v-for="it in segLayout.full" :key="it.key" class="aw-seg-item full"
+            :class="[it.cls, { on: it.active }]" :disabled="it.disabled" :title="it.title"
+            @click="onSegClick(it)">{{ it.label }}</button>
+        </div>
+        <!-- R（会话分段）在左列，P（PanguML 窗口）在右列；
+             P 窗口按它覆盖的 R 段数跨行，左右对照即可看出大致重叠范围。 -->
+        <div v-if="segLayout.roller.length || segLayout.pg.length"
+          class="aw-seg-cols" :class="{ single: segLayout.cols === 1 }">
+          <button v-for="r in segLayout.roller" :key="r.it.key" class="aw-seg-item"
+            :class="[r.it.cls, { on: r.it.active, changed: r.it.changed, linked: r.it.linked }]"
+            :style="{ gridColumn: 1, gridRow: r.row }"
+            :disabled="r.it.disabled" :title="r.it.title"
+            @click="onSegClick(r.it)">{{ r.it.label }}</button>
+          <button v-for="p in segLayout.pg" :key="p.it.key" class="aw-seg-item"
+            :class="[p.it.cls, { on: p.it.active, linked: p.it.linked, gap: p.it.gap }]"
+            :style="{ gridColumn: segLayout.cols === 2 ? 2 : 1,
+              gridRow: `${p.row} / span ${p.span}` }"
+            :disabled="p.it.disabled" :title="p.it.title"
+            @click="onSegClick(p.it)">{{ p.it.label }}</button>
         </div>
       </div>
     </section>
@@ -200,16 +250,22 @@
           </div>
         </div>
         <div class="aw-session" :class="{ 'is-full': full, 'no-inspector': !inspectorOpen }">
-          <PanguTraceView class="aw-session-main"
+          <PanguTraceView class="aw-session-main" ref="traceRef"
             :session="selectedSession" :load-file="loadSessionFile"
             :instance-id="props.instanceId" :task="task"
             :loading="sessionLoading" :error="sessionError"
-            @window-change="onSessionWindowChange" />
-          <PanguInspector v-if="inspectorOpen" class="aw-session-side"
+            :focus-window-id="focusWindowId"
+            @window-change="onSessionWindowChange"
+            @raw-change="onSessionRawChange"
+            @open-tab="onTraceOpenTab"
+            @open-format="onTraceOpenFormat"
+            @open-peer-window="onOpenPeerWindow"
+            @timeline-change="onSessionTimeline" />
+          <PanguInspector v-if="inspectorOpen" ref="inspectorRef" class="aw-session-side"
             :session="selectedSession" :window="activeSessionWindow"
             :raw-text="currentSessionRaw" :loading="sessionLoading"
-            :load-file="loadSessionFile"
-            @close="inspectorOpen = false" />
+            :load-file="loadSessionFile" :active-file-path="activeSessionPath"
+            @close="inspectorOpen = false" @open-file="onInspectorOpenFile" />
         </div>
       </template>
 
@@ -366,7 +422,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Folder, Document, Search, Refresh, Box, ArrowLeft, ArrowRight } from '@element-plus/icons-vue'
 import api from '../api'
@@ -404,6 +460,9 @@ const VIEW_MODES = [
   // 一个会话由多个 jsonl 共同描述，只有按目录聚起来才能看出「窗口、分类、评价版」。
   { id: 'panguml', label: 'PanguML' },
   { id: 'sessions', label: '会话' },
+  // 本地网关（logs_proxy）原先只在「分组视图 → 本地网关」里能找到，
+  // 这里提成与「会话」并列的独立视图，点开仍是 GatewayViewer。
+  { id: 'gateway', label: '本地网关' },
 ]
 
 // 后端 /content 的 limit 上限（artifacts.py: Query(..., le=2000000)）。
@@ -481,6 +540,15 @@ const pangumlGroups = computed(() => deliveryGroups.value.panguml
     windows: g.files.filter(f => PG_NAME.test(f.name)).length,
     total: g.files.reduce((n, f) => n + (f.size || 0), 0),
   })))
+// 本地网关视图的条目：与分组视图同一套排序（请求总览最前、时段请求新的在前、日志/汇总在后）
+const gatewayEntries = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  const gwRank = rel => (rel === GATEWAY_INDEX_REL ? 0 : isGatewayDataEntry(rel) ? 1 : 2)
+  return flatEntries.value
+    .filter(f => isGatewayEntry(f.rel))
+    .filter(f => !kw || `${f.name} ${f.rel}`.toLowerCase().includes(kw))
+    .sort((a, b) => gwRank(a.rel) - gwRank(b.rel) || b.rel.localeCompare(a.rel))
+})
 const sessionGroups = computed(() => deliveryGroups.value.sessions
   .filter(g => matchKeyword(g.files))
   .map(g => ({
@@ -684,6 +752,7 @@ function selectTask(name, force = false) {
   selected.value = null
   // 会话视图的缓存按 task 分键，切任务时一并清掉，避免同名相对路径串味
   selectedSession.value = null
+  sessionTimeline.value = null
   sessionCache.clear()
   sessionError.value = ''
   revokeBlob()
@@ -1111,6 +1180,9 @@ async function openDeliverySession (kind, s) {
   selectedSession.value = null
   activeSessionWindow.value = null
   activeSessionEntry.value = null
+  activeSessionPath.value = ''
+  focusWindowId.value = ''
+  sessionTimeline.value = null
   currentSessionRaw.value = ''
   revokeBlob()
   try {
@@ -1168,12 +1240,102 @@ async function openDeliverySession (kind, s) {
 
 function toggleInspector () { inspectorOpen.value = !inspectorOpen.value }
 
+// 详情栏与轨迹区的联动：tab 切换、结果文件点击、R/P 时间线跳转。
+const traceRef = ref(null)
+const inspectorRef = ref(null)
+const activeSessionPath = ref('')
+const focusWindowId = ref('')
+const pendingTab = ref('')
+const sessionTimeline = ref(null)
+const segLayout = computed(() => {
+  const items = sessionTimeline.value?.items || []
+  const full = items.filter(i => i.cls === 'full')
+  const roller = items.filter(i => i.cls === 'r')
+  const pg = items.filter(i => i.cls === 'p')
+  const cols = roller.length && pg.length ? 2 : 1
+  // 统一按行号排：R 每段一行；P 从其覆盖的第一段起跨 span 行（无配对时一行一窗）。
+  const rows = Math.max(roller.length, pg.reduce((m, p) => Math.max(m, (p.start ?? 0) + (p.span || 1)), 0))
+  return {
+    full, cols, rows,
+    roller: roller.map((it, i) => ({ it, row: i + 1 })),
+    pg: pg.map((it, i) => ({ it, row: (it.start ?? i) + 1, span: Math.max(1, it.span || 1) })),
+  }
+})
+function onSessionTimeline (tl) { sessionTimeline.value = tl || null }
+function onSegClick (it) { traceRef.value?.timelineClick?.(it.key) }
+
+function onSessionRawChange ({ path, text }) {
+  activeSessionPath.value = path || ''
+  if (text) currentSessionRaw.value = text
+}
+
+function onTraceOpenTab (name) {
+  // 详情栏收起时先展开，再等它挂载后切 tab
+  if (!inspectorOpen.value) inspectorOpen.value = true
+  pendingTab.value = name
+  nextTick(() => {
+    if (inspectorRef.value?.setTab) inspectorRef.value.setTab(name)
+    else if (pendingTab.value) {
+      // 组件还没挂载：下一帧再试一次
+      nextTick(() => inspectorRef.value?.setTab?.(pendingTab.value))
+    }
+    pendingTab.value = ''
+  })
+}
+
+function onTraceOpenFormat (key) {
+  // 时间线点 ACTF 全程：切到该格式并展开全部
+  if (selectedSession.value?.kind === 'sessions') {
+    const tv = traceRef.value
+    if (tv?.selectFormat) tv.selectFormat(key)
+  }
+}
+
+// 时间线点 P 窗：切到配对目录里的 PanguML 会话，并定位到对应窗口
+async function onOpenPeerWindow (windowId) {
+  const s = selectedSession.value
+  if (!s?.peer) return
+  const peer = s.peer
+  focusWindowId.value = windowId || ''
+  // peer 已在 openDeliverySession 里解析过（带 kind/root/pg），直接作为选中会话
+  sessionLoading.value = true
+  try {
+    selectedSession.value = { ...peer, peer: s }
+    activeSessionWindow.value = null
+    activeSessionEntry.value = null
+    currentSessionRaw.value = ''
+  } finally { sessionLoading.value = false }
+}
+
+// 详情栏「结果文件」点击：Roller 切格式；PanguML 切窗口所在的文件/行
+async function onInspectorOpenFile (f) {
+  const s = selectedSession.value
+  if (!s || !f?.path) return
+  if (s.kind === 'sessions') {
+    const name = f.name || f.path.split('/').pop()
+    if (name === 'trace_actf.json' || name === 'trace.jsonl' || name === 'subagents.jsonl'
+      || name === 'trace_sft.json' || name === 'sft.jsonl' || name === 'sft_segments.jsonl') {
+      traceRef.value?.selectFormat?.(name)
+    } else if (/(^|\/)sft_segments\/\d+\.json$/i.test(f.path)) {
+      const idx = (s.segments || []).findIndex(x => x.path === f.path)
+      if (idx >= 0) traceRef.value?.openSegment?.(idx)
+    }
+    return
+  }
+  const w = (s.pg || []).find(x => x.entries.some(e => e.item.path === f.path))
+  if (w) {
+    const visIdx = (traceRef.value?.visibleWindowsFor?.() || []).indexOf(w)
+    if (visIdx >= 0) traceRef.value?.setWindowIndex?.(visIdx)
+  }
+}
+
 async function onSessionWindowChange (w, entry) {
   activeSessionWindow.value = w || null
   activeSessionEntry.value = entry || null
   currentSessionRaw.value = ''
   const picked = entry || w?.entries?.[0]
   if (!picked) return
+  activeSessionPath.value = picked.item.path
   const got = await loadSessionFile(picked.item.path).catch(() => null)
   if (!got) return
   currentSessionRaw.value = got.text.slice(picked.start, picked.end)
@@ -1532,7 +1694,33 @@ onBeforeUnmount(() => { stopPoll(); revokeBlob(); clearPdfCache() })
 .aw-session.no-inspector { grid-template-columns: minmax(0, 1fr); }
 .aw-session-main { min-width: 0; min-height: 0; display: flex; }
 .aw-session-side { min-width: 0; min-height: 0; display: flex; }
-.aw-session-main > * { flex: 1; min-width: 0; }
+.aw-seg-panel { flex: none; max-height: 42%; overflow: auto; padding: 8px 10px 10px;
+  border-top: 1px solid var(--el-border-color-lighter, #ebeef5); background: #fbfcfe; }
+.aw-seg-head { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #7a8794;
+  margin-bottom: 6px; }
+.aw-seg-head > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+.aw-seg-link { border: 0; background: transparent; color: #2f6feb; font-size: 11px;
+  cursor: pointer; padding: 0; flex: none; }
+.aw-seg-full { margin-bottom: 4px; }
+.aw-seg-full .aw-seg-item { width: 100%; }
+.aw-seg-cols { display: grid; grid-template-columns: 1fr 1fr; column-gap: 6px; row-gap: 4px;
+  align-items: stretch; }
+.aw-seg-cols.single { grid-template-columns: 1fr; }
+.aw-seg-cols .aw-seg-item { min-height: 24px; }
+.aw-seg-item { font-size: 11px; padding: 3px 6px; border-radius: 6px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; border: 1px solid #d7dee8; background: #fff;
+  color: #55606d; cursor: pointer; }
+.aw-seg-item.changed { border-color: #e6a23c; color: #8a6d1f; background: #fff8e6; }
+.aw-seg-item.linked { border-color: #9ab8f5; background: #eef4ff; color: #1a56b0; }
+.aw-seg-item.on { background: #2f6feb; border-color: #2f6feb; color: #fff; }
+.aw-seg-item:disabled { cursor: default; opacity: .55; }
+.aw-seg-item.gap { opacity: .4; }
+.aw-seg-item.full { grid-column: 1 / -1; }
+/* 组件根元素会继承 aw-session-main 类（class 透传），所以这里不能再写
+   `> * { flex: 1 }`：那会把 PanguTraceView 里的 .pg-bar 也拉成 flex:1，
+   工具栏和轨迹区平分高度，中间出现一大块空白。 */
+.aw-session-main > * { min-width: 0; }
 .aw-session.is-full { position: fixed; inset: 0; z-index: 2000; background: #fff; }
 @media (max-width: 1100px) {
   .aw-session { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(220px, 40%); }

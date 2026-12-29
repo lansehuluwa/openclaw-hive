@@ -393,6 +393,16 @@ export function groupDeliverySessions (entries) {
       sessions.get(root).push(e)
     }
   }
+  // 旧交付物在 logs/ 根下只放元数据（evaluator_use.log / traj_stats_result.json），
+  // 同目录已有 logs/roller/ 时把它们并进 roller 会话，不单独列一个「仅元数据」条目。
+  for (const root of [...sessions.keys()]) {
+    if (!/logs\/$/i.test(root)) continue
+    const rollerRoot = root + 'roller/'
+    if (sessions.has(rollerRoot)) {
+      sessions.set(rollerRoot, sessions.get(rollerRoot).concat(sessions.get(root)))
+      sessions.delete(root)
+    }
+  }
   const toList = map => [...map.entries()]
     .map(([root, files]) => ({ root, files: files.sort((a, b) => a.rel.localeCompare(b.rel)) }))
     .sort((a, b) => a.root.localeCompare(b.root))

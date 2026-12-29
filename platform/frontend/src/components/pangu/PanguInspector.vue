@@ -16,6 +16,66 @@
           <span>{{ row[0] }}</span><span :title="String(row[1] ?? '')">{{ row[1] ?? '—' }}</span>
         </div>
         <div v-if="!overview.length" class="pg-ins-empty">暂无可展示的元数据。</div>
+
+        <!-- 逐轮评审（Roller 的 evaluator_use.log，或 PanguML 评价副本里的评审） -->
+        <template v-if="evaluations.length">
+          <h4 class="pg-ins-h">{{ reviewHeading }}</h4>
+          <details v-for="(entry, i) in evaluations" :key="i" class="pg-ins-fold">
+            <summary>{{ evaluationTitle(entry, i) }}</summary>
+            <div class="pg-ins-inset">
+              <p class="pg-ins-sub">{{ entry.error || entry.evaluation?.reason || '' }}</p>
+              <p v-for="(b, name) in entry.evaluation?.bucket_scores || {}" :key="name" class="pg-ins-sub">
+                {{ name }}　{{ b?.passed }}/{{ b?.total }} 项通过
+              </p>
+              <details v-for="(c, j) in (entry.evaluation?.rubric_checks || [])" :key="j" class="pg-ins-fold">
+                <summary>{{ rubricMark(c) }}{{ c.criterion || c.rubric_id || '评分项' }}</summary>
+                <p class="pg-ins-sub">{{ c.evidence || '未提供证据' }}</p>
+              </details>
+              <details class="pg-ins-fold">
+                <summary>评审原文</summary>
+                <pre class="pg-ins-pre">{{ fmt(entry) }}</pre>
+              </details>
+            </div>
+          </details>
+        </template>
+
+        <!-- 窗口元数据 -->
+        <details v-if="windowMeta" class="pg-ins-fold">
+          <summary>窗口元数据</summary>
+          <pre class="pg-ins-pre">{{ fmt(windowMeta) }}</pre>
+        </details>
+
+        <!-- 目录转换统计（filter_stats.json） -->
+        <details v-if="pgStats" class="pg-ins-fold">
+          <summary>目录转换统计</summary>
+          <div class="pg-ins-inset">
+            <div v-for="row in statsRows" :key="row[0]" class="pg-ins-row">
+              <span>{{ row[0] }}</span><span>{{ row[1] }}</span>
+            </div>
+            <details class="pg-ins-fold">
+              <summary>filter_stats.json</summary>
+              <pre class="pg-ins-pre">{{ fmt(pgStats) }}</pre>
+            </details>
+          </div>
+        </details>
+
+        <!-- 结果文件列表 -->
+        <template v-if="resultFiles.length">
+          <h4 class="pg-ins-h">结果文件</h4>
+          <button v-for="f in resultFiles" :key="f.path" class="pg-ins-file"
+            :class="{ on: f.path === activeFilePath }" :title="f.path" @click="$emit('open-file', f)">
+            <span>{{ f.label }}</span><small>{{ sizeText(f.size) }}</small>
+          </button>
+        </template>
+
+        <details v-if="session?.hive && Object.keys(session.hive).length" class="pg-ins-fold">
+          <summary>Hive 轨迹统计</summary>
+          <pre class="pg-ins-pre">{{ fmt(session.hive) }}</pre>
+        </details>
+        <details v-if="session?.info && Object.keys(session.info).length" class="pg-ins-fold">
+          <summary>Roller 运行信息</summary>
+          <pre class="pg-ins-pre">{{ fmt(session.info) }}</pre>
+        </details>
       </template>
 
       <!-- 系统提示词 / 工具：直接取窗口的 messages / tools（PanguML 才有） -->
@@ -24,8 +84,16 @@
         <div v-else class="pg-ins-empty">当前记录里没有系统提示词。</div>
       </template>
       <template v-else-if="tab === 'tools'">
-        <pre v-if="toolsText" class="pg-ins-pre">{{ toolsText }}</pre>
+        <p v-if="tools.length" class="pg-ins-sub">工具定义 · {{ tools.length }}</p>
         <div v-else class="pg-ins-empty">当前记录里没有工具定义。</div>
+        <details v-if="toolsCapture" class="pg-ins-fold">
+          <summary>工具采集信息</summary>
+          <pre class="pg-ins-pre">{{ fmt(toolsCapture) }}</pre>
+        </details>
+        <details v-for="(def, i) in tools" :key="i" class="pg-ins-fold">
+          <summary>{{ toolName(def) }}</summary>
+          <pre class="pg-ins-pre">{{ fmt(def) }}</pre>
+        </details>
       </template>
 
       <!-- JSON：当前窗口 / ACTF 原文，格式化 + 高亮 -->
@@ -93,7 +161,7 @@
 import { ref, computed, watch } from 'vue'
 import { formatJson, highlightJson } from '../../utils/artifacts'
 import {
-  PG_LABELS, checkSession, parseJsonl, segmentDiffs, segmentReason, subagentDelegations,
+  PG_LABELS, checkSession, parseJsonl, pgReview, segmentDiffs, segmentReason, subagentDelegations,
 } from '../../utils/panguml'
 
 const props = defineProps({
@@ -104,6 +172,7 @@ const props = defineProps({
   loading: { type: Boolean, default: false },
   // 按需读文件（load(path) → Promise<{text}>），由 ArtifactWorkspace 提供
   loadFile: { type: Function, default: null },
+  activeFilePath: { type: String, default: '' },
 })
 defineEmits(['close'])
 
@@ -117,6 +186,9 @@ const TABS = [
   { id: 'checks', label: '完整性检查' },
 ]
 const tab = ref('overview')
+// 由 ArtifactWorkspace 的「分段差异 ↗」等入口调用
+function setTab (name) { if (TABS.some(t => t.id === name)) tab.value = name }
+defineExpose({ setTab })
 
 const parsed = computed(() => {
   if (!props.rawText) return null
@@ -126,38 +198,130 @@ const parsed = computed(() => {
 const overview = computed(() => {
   const s = props.session
   if (!s) return []
-  const rows = [['类型', s.kind === 'panguml' ? 'PanguML' : 'Roller'],
-    ['目录', s.root], ['模型', s.model], ['框架', s.harness]]
+  const rows = []
+  const add = (k, v) => {
+    if (v == null || v === '') return
+    rows.push([k, typeof v === 'number' ? String(v) : (typeof v === 'string' ? v : fmt(v))])
+  }
+  const meta = parsed.value?.meta_info
+  const unique = meta?.unique_info
   if (s.kind === 'panguml') {
     const w = props.window
-    if (w) {
-      rows.push(['窗口', `${w.index ?? '—'} / ${w.total ?? '—'}`],
-        ['分类', PG_LABELS[w.track] || w.track || '—'],
-        ['完成度', w.score ?? '—'])
-    }
-    const meta = parsed.value?.meta_info
-    if (meta) {
-      rows.push(['task_id', meta.task_id], ['session_id', meta.session_id],
-        ['生成日期', meta.response_generate_time], ['轮次', meta.rounds])
-      const unique = meta.unique_info || {}
-      rows.push(['来源路径', unique.path])
-      const evalResult = unique.eval_result
-      if (evalResult?.level) rows.push(['评价等级', evalResult.level])
-      const rubrics = (evalResult?.eval_rubrics_list || []).filter(Boolean)
-      const last = rubrics[rubrics.length - 1]
-      if (last?.completion != null) rows.push(['评审完成度', last.completion])
-      if (last?.reason) rows.push(['评审依据', last.reason])
-    }
+    add('任务', s.task)
+    add('模型', meta?.teacher || s.model)
+    add('格式', parsed.value && `PanguML ${parsed.value.version || ''}`)
+    add('分类', PG_LABELS[w?.track] || w?.track)
+    add('窗口', meta && `${meta.context_window} / ${meta.context_windows}`)
+    const review = pgReview(parsed.value)
+    add('Hive 完成度', Number.isFinite(review?.completion) ? review.completion
+      : (w?.linkedReview?.score ?? (w?.track === 'truncated' ? '截断记录无独立评价' : '当前记录无评分')))
+    add('评分来源', w?.linkedReview?.scoreSource)
+    add('记录等级', unique?.eval_result?.level)
+    add('对话轮数', meta?.rounds)
+    add('助手回复', unique?.info?.assistant_num)
+    add('工具结果', unique?.info?.tool_num)
+    add('生成日期', meta?.response_generate_time)
+    add('会话 ID', meta?.session_id)
+    add('记录 UUID', unique?.uuid)
+    add('当前路径', props.rawText ? '' : '')
   } else {
     const m = s.metrics || {}
-    rows.push(['步骤', m.steps], ['工具调用', m.calls], ['思考步骤', m.thoughts],
-      ['Tokens', m.tokens], ['缓存读取', m.cache], ['缓存写入', m.write],
-      ['耗时 (s)', m.duration], ['评分', s.score], ['评分来源', s.scoreSource],
-      ['评审轮次', s.evaluations?.length])
-    if (m.reason) rows.push(['未生成样本原因', m.reason])
+    const usage = s.usage || {}
+    const info = s.info || {}
+    const timing = s.timing || {}
+    add('任务', s.task || s.name)
+    add('模型', s.model || '未提供')
+    add(s.imported ? '导入状态' : '状态', s.status || '未提供')
+    add('评测集', s.bench?.bench)
+    add('分类', s.bench?.category)
+    add('评分', Number.isFinite(s.score) ? s.score : (s.scoreSource || '未提供'))
+    add('框架', s.harness || '未提供')
+    add('评分来源', s.scoreSource)
+    add('轨迹等级', info.sample_count > 1 ? null : s.hive?.task_level)
+    add('首次评审完成度', info.sample_count > 1 ? null : s.hive?.best_completion)
+    add('请求次数', usage.request_count)
+    add('尝试次数', info.attempts?.length || undefined)
+    add('总 token', usage.total_tokens ?? m.tokens)
+    add('输入 token', usage.input_tokens ?? m.input)
+    add('输出 token', usage.output_tokens ?? m.output)
+    add('缓存读取', usage.cache_read_tokens ?? m.cache)
+    add('缓存写入', usage.cache_write_tokens ?? m.write)
+    add('执行耗时', secondsText(timing.elapsed_seconds ?? usage.elapsed_seconds ?? m.duration))
+    add('开始时间', timing.started_at ?? m.start)
+    add('结束时间', timing.finished_at ?? m.end)
+    add('步骤数', m.steps)
+    add('工具调用', m.calls)
+    add('含思考的步骤', m.thoughts)
+    add('ACTF', m.steps == null ? '未读取' : '可用')
+    add('训练起点索引', parsed.value?.target_start_index)
+    add('当前路径', props.activeFilePath)
   }
-  return rows.filter(r => r[1] != null && r[1] !== '')
+  return rows
 })
+
+const windowMeta = computed(() => parsed.value?.meta_info || null)
+const pgStats = computed(() => props.session?.pgStats || null)
+const statsRows = computed(() => {
+  const data = pgStats.value
+  if (!data) return []
+  const summary = data.summary || {}
+  const out = []
+  for (const [name, count] of Object.entries({
+    ...(summary.tracks || {}), 过滤: data.filter?.filtered, 转换错误: summary.conversion_errors,
+  })) {
+    if (count != null) out.push([name, count])
+  }
+  return out
+})
+
+const evaluations = computed(() => {
+  const s = props.session
+  if (!s) return []
+  const w = props.window
+  if (s.kind === 'panguml') {
+    if (w?.linkedReview?.evaluations?.length) return w.linkedReview.evaluations
+    const review = pgReview(parsed.value)
+    return review ? [{ evaluation: review }] : []
+  }
+  return s.evaluations || []
+})
+const reviewHeading = computed(() => (props.session?.kind === 'panguml' ? 'Hive 任务评审' : 'Hive 逐轮评审'))
+function evaluationTitle (entry, i) {
+  const ev = entry?.evaluation || {}
+  const score = entry?.error ? '评审失败' : (Number.isFinite(ev.completion) ? `${ev.completion} / 1` : '未评分')
+  const prefix = props.session?.kind === 'panguml' ? '最近一次有效评价' : `第 ${entry?.turn ?? i + 1} 轮`
+  return `${prefix} · ${score}`
+}
+function rubricMark (c) {
+  if (c?.passed === 1 || c?.passed === true) return '✓ '
+  if (c?.passed === 0 || c?.passed === false) return '✗ '
+  return ''
+}
+function secondsText (v) {
+  if (v == null || !Number.isFinite(Number(v))) return null
+  const n = Number(v)
+  return n >= 60 ? `${Math.floor(n / 60)} 分 ${(n % 60).toFixed(1)} 秒` : `${n.toFixed(2)} 秒`
+}
+const resultFiles = computed(() => {
+  const s = props.session
+  if (!s) return []
+  const files = s.files || []
+  return files
+    .filter(f => /(^|\/)(?:[^/]+\.json|[^/]+\.jsonl|[^/]+\.log)$/i.test(f.path || '') || f.path)
+    .map(f => ({
+      path: f.path,
+      name: f.name || f.path.split('/').pop(),
+      label: f.name || f.path.split('/').pop(),
+      size: f.size || 0,
+      rel: f.rel || f.path,
+    }))
+})
+function sizeText (n) {
+  if (!n) return '0 B'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
 
 const systemPrompt = computed(() => {
   const messages = parsed.value?.messages
@@ -166,10 +330,12 @@ const systemPrompt = computed(() => {
   return typeof sys?.content === 'string' ? sys.content : ''
 })
 
-const toolsText = computed(() => {
-  const tools = parsed.value?.tools
-  return Array.isArray(tools) && tools.length ? JSON.stringify(tools, null, 2) : ''
-})
+const tools = computed(() => (Array.isArray(parsed.value?.tools) ? parsed.value.tools.filter(Boolean) : []))
+const toolsCapture = computed(() => parsed.value?.tools_capture || null)
+function toolName (def) {
+  const t = def?.function || def?.custom || def || {}
+  return t.name || def?.toolName || '工具调用'
+}
 
 const jsonState = computed(() => (props.rawText ? formatJson(props.rawText) : null))
 const jsonHtml = computed(() => (jsonState.value ? highlightJson(jsonState.value.text) : ''))
@@ -178,12 +344,19 @@ const jsonHtml = computed(() => (jsonState.value ? highlightJson(jsonState.value
 // 分段差异要 sft_segments/*.json（按 info.json 的 trajectory.sft_segments 定位），
 // 子助手树/完整性检查要 trace_actf.json + trace.jsonl。全部走 loadFile，按需取。
 const extra = ref({})          // path → text
+const extraErrors = ref({})    // path → 读取失败原因
 const extraLoading = ref(false)
 const diffIndex = ref(1)
 
-const info = computed(() => props.session?.info || {})
-const parts = computed(() => (Array.isArray(info.value?.trajectory?.sft_segments)
-  ? info.value.trajectory.sft_segments : []))
+// Roller 会话的 segments 已由 parseRollerSession 拼好完整路径（infoDir + path）；
+// PanguML 视图里 Roller 是 peer，同样取它的 segments。
+const rollerSession = computed(() => {
+  const s = props.session
+  if (!s) return null
+  return s.kind === 'sessions' ? s : (s.peer || null)
+})
+const parts = computed(() => (Array.isArray(rollerSession.value?.segments)
+  ? rollerSession.value.segments : []))
 
 function fmt (v) {
   if (typeof v === 'string') return v
@@ -196,8 +369,16 @@ async function loadOnce (path) {
   try {
     const res = await props.loadFile(path)
     extra.value = { ...extra.value, [path]: res?.text || '' }
+    if (extraErrors.value[path]) {
+      const { [path]: _, ...rest } = extraErrors.value
+      extraErrors.value = rest
+    }
     return extra.value[path]
-  } catch { return null }
+  } catch (e) {
+    const detail = e?.response?.data?.detail || e?.message || '读取失败'
+    extraErrors.value = { ...extraErrors.value, [path]: detail }
+    return null
+  }
 }
 
 const segOptions = computed(() => parts.value.map((s, i) => ({
@@ -212,9 +393,15 @@ const diff = computed(() => {
     return { ok: false, note: '此会话没有分段 SFT（或只有一段），无法对比相邻分段。' }
   }
   const i = Math.min(Math.max(1, diffIndex.value), list.length - 1)
-  const aText = extra.value[segPath(list[i - 1])]
-  const bText = extra.value[segPath(list[i])]
-  if (aText == null || bText == null) return { ok: false, note: '正在加载相邻分段…' }
+  const aPath = segPath(list[i - 1])
+  const bPath = segPath(list[i])
+  const aText = extra.value[aPath]
+  const bText = extra.value[bPath]
+  if (aText == null || bText == null) {
+    const err = extraErrors.value[aPath] || extraErrors.value[bPath]
+    if (err) return { ok: false, note: `分段读取失败：${err}` }
+    return { ok: false, note: '正在加载相邻分段…' }
+  }
   let a, b
   try { a = JSON.parse(aText); b = JSON.parse(bText) } catch {
     return { ok: false, note: '分段文件无法解析。' }
@@ -224,8 +411,12 @@ const diff = computed(() => {
 })
 
 function segPath (meta) {
-  if (!meta?.path) return ''
-  return (props.session?.infoDir || props.session?.root || '') + meta.path
+  const p = meta?.path || ''
+  if (!p) return ''
+  if (p.startsWith('/')) return p
+  // parseRollerSession 已把 infoDir 拼进 path；未拼时才补上
+  const dir = rollerSession.value?.infoDir || rollerSession.value?.root || ''
+  return (dir && !p.startsWith(dir)) ? dir + p : p
 }
 
 const actfSteps = computed(() => {
@@ -264,6 +455,7 @@ watch([tab, () => props.session], async ([tab, session]) => {
   extra.value = {}
   if (!['diff', 'agents', 'checks'].includes(tab)) return
   extraLoading.value = true
+  extraErrors.value = {}
   try {
     const paths = []
     if (tab === 'diff') {
@@ -331,4 +523,10 @@ watch(diffIndex, async (i) => {
 .pg-ins-fold summary { cursor: pointer; color: #55606d; }
 .pg-ins-check { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0;
   font-size: 12px; border-bottom: 1px dashed #f0f3f7; }
+.pg-ins-inset { padding-left: 8px; }
+.pg-ins-file { display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  width: 100%; text-align: left; font-size: 12px; padding: 4px 8px; margin-bottom: 4px;
+  border: 1px solid #d7dee8; border-radius: 6px; background: #fff; color: #303b47; cursor: pointer; }
+.pg-ins-file.on { border-color: #2f6feb; background: #eef4ff; }
+.pg-ins-file small { color: #8a96a3; flex: none; }
 </style>
